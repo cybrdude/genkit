@@ -20,12 +20,13 @@ import asyncio
 import os
 import queue
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import cast, get_args, get_type_hints
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from genkit_google_genai import (
+    EmbeddingConfig,
     GeminiConfig,
     GeminiImageConfig,
     GeminiTtsConfig,
@@ -33,19 +34,28 @@ from genkit_google_genai import (
     GoogleAI,
     VertexAI,
 )
+from genkit_google_genai._evaluators._evaluation import VertexAIEvaluationMetricType
 from genkit_google_genai._google import (
     GOOGLEAI_PLUGIN_NAME,
     VERTEXAI_PLUGIN_NAME,
     GenaiModels,
     _list_genai_models,
+    _new_gemini,
     googleai_name,
     vertexai_name,
 )
 from genkit_google_genai._models._veo import VeoConfig, VeoModel
+from genkit_google_genai._models._virtual_try_on import VirtualTryOnConfig
 from google.genai import types as genai_types
 
-from genkit import BaseDataPoint, Genkit, GenkitError, Message, Operation, Part, Role
-from genkit.model import ModelRequest
+from genkit import Document, Genkit, GenkitError, Message, Operation, Part, Role
+
+# TID251: whitebox check that the advertised `customOptions` matches core's
+# null-default-stripping schema helper, which has no public export.
+from genkit._core._schema import custom_options_schema  # noqa: TID251
+from genkit.embedder import EmbedRequest, EmbedResponse
+from genkit.evaluator import BaseDataPoint
+from genkit.model import BackgroundModel, ModelRequest
 from genkit.plugin_api import Action, ActionKind, to_json_schema
 
 
@@ -193,7 +203,28 @@ async def test_vertexai_with_api_key_and_no_project_lists_no_evaluators(
     with patch.dict(os.environ, {'GCLOUD_PROJECT': '', 'GOOGLE_CLOUD_PROJECT': ''}):
         plugin = VertexAI(api_key='k')
         actions = await plugin.list_actions()
-    assert not [a for a in actions if a.action_type == ActionKind.EVALUATOR]
+    assert not [a for a in actions if a.kind == ActionKind.EVALUATOR]
+
+
+@patch('genkit_google_genai._google.genai.client.Client')
+@patch('genkit_google_genai._google._list_genai_models')
+@pytest.mark.asyncio
+async def test_vertex_init_does_not_create_a_second_app(mock_list_models: MagicMock, mock_client: MagicMock) -> None:
+    """Starting VertexAI(project='p') builds its evaluators without constructing another Genkit app."""
+    mock_list_models.return_value = GenaiModels()
+    plugin = VertexAI(project='p', location='us-central1')
+
+    with patch.object(Genkit, '__init__', side_effect=AssertionError('plugin constructed a second Genkit app')):
+        actions = await plugin.init()
+        resolved = await plugin.resolve(ActionKind.EVALUATOR, 'fluency')
+
+    evaluators = [a for a in actions if a.kind == ActionKind.EVALUATOR]
+    assert sorted(a.name for a in evaluators) == sorted(f'vertexai/{m.lower()}' for m in VertexAIEvaluationMetricType)
+    fluency = next(a for a in evaluators if a.name == 'vertexai/fluency')
+    assert cast('dict[str, object]', fluency.metadata['evaluator'])['evaluatorDisplayName'] == 'Fluency'
+    assert resolved is not None
+    assert resolved.kind == ActionKind.EVALUATOR
+    assert resolved.name == 'vertexai/fluency'
 
 
 @patch('genkit_google_genai._google.genai.client.Client')
@@ -214,10 +245,10 @@ async def test_googleai_runtime_clients_are_loop_local(mock_client_ctor: MagicMo
     second = plugin._runtime_client()
     assert first is second
 
-    q: queue.Queue[MagicMock] = queue.Queue()
+    q: queue.Queue[object] = queue.Queue()
 
     def _other_thread() -> None:
-        async def _get_client() -> MagicMock:
+        async def _get_client() -> object:
             return plugin._runtime_client()
 
         loop = asyncio.new_event_loop()
@@ -234,6 +265,44 @@ async def test_googleai_runtime_clients_are_loop_local(mock_client_ctor: MagicMo
     other_loop_client = q.get_nowait()
 
     assert other_loop_client is not first
+
+
+@patch('genkit_google_genai._google.genai.client.Client')
+@pytest.mark.asyncio
+@pytest.mark.parametrize('legacy_response_schema', [None, False, True])
+async def test_googleai_legacy_response_schema_threads_to_gemini_model(
+    mock_client_ctor: MagicMock, legacy_response_schema: bool | None
+) -> None:
+    """The plugin option reaches every GeminiModel GoogleAI constructs, and is off when left out.
+
+    Runs under the event loop because _new_gemini fetches the loop-local client.
+    """
+    plugin = (
+        GoogleAI(api_key='test-key')
+        if legacy_response_schema is None
+        else GoogleAI(api_key='test-key', legacy_response_schema=legacy_response_schema)
+    )
+
+    assert _new_gemini(plugin, 'gemini-2.5-flash')._legacy_response_schema is bool(legacy_response_schema)
+
+
+@patch('genkit_google_genai._google.genai.client.Client')
+@pytest.mark.asyncio
+@pytest.mark.parametrize('legacy_response_schema', [None, False, True])
+async def test_vertexai_legacy_response_schema_threads_to_gemini_model(
+    mock_client_ctor: MagicMock, legacy_response_schema: bool | None
+) -> None:
+    """The plugin option reaches every GeminiModel VertexAI constructs, and is off when left out.
+
+    Runs under the event loop because _new_gemini fetches the loop-local client.
+    """
+    plugin = (
+        VertexAI(project='test-project')
+        if legacy_response_schema is None
+        else VertexAI(project='test-project', legacy_response_schema=legacy_response_schema)
+    )
+
+    assert _new_gemini(plugin, 'gemini-2.5-flash')._legacy_response_schema is bool(legacy_response_schema)
 
 
 def test_genai_models_container() -> None:
@@ -254,9 +323,41 @@ async def test_googleai_resolve_model(mock_list_models: MagicMock, mock_client: 
     plugin = GoogleAI(api_key='test-key')
     action = await plugin.resolve(ActionKind.MODEL, 'gemini-2.0-flash')
 
-    assert action is not None
+    assert isinstance(action, Action)
     assert action.kind == ActionKind.MODEL
     assert action.name == 'googleai/gemini-2.0-flash'
+
+
+def _null_defaults(node: object, path: str = '') -> list[str]:
+    """Paths in a JSON schema that publish ``"default": null``."""
+    found: list[str] = []
+    if isinstance(node, dict):
+        for key, value in cast('dict[str, object]', node).items():
+            if key == 'default' and value is None:
+                found.append(path)
+            found.extend(_null_defaults(value, f'{path}/{key}'))
+    elif isinstance(node, list):
+        for i, item in enumerate(cast('list[object]', node)):
+            found.extend(_null_defaults(item, f'{path}/{i}'))
+    return found
+
+
+@patch('genkit_google_genai._google.genai.client.Client')
+@patch('genkit_google_genai._google._list_genai_models')
+@pytest.mark.asyncio
+async def test_gemini_custom_options_publish_no_null_defaults(
+    mock_list_models: MagicMock, mock_client: MagicMock
+) -> None:
+    """A Dev UI form that prefills defaults must not send every optional field back as null."""
+    mock_list_models.return_value = GenaiModels()
+
+    plugin = GoogleAI(api_key='test-key')
+    action = await plugin.resolve(ActionKind.MODEL, 'gemini-2.5-flash')
+
+    assert action is not None
+    custom_options = _custom_options(action)
+    assert cast('dict[str, object]', custom_options)['properties']
+    assert _null_defaults(custom_options) == []
 
 
 @patch('genkit_google_genai._google.genai.client.Client')
@@ -271,10 +372,10 @@ async def test_googleai_resolve_gemini_image_uses_image_config(
     plugin = GoogleAI(api_key='test-key')
     action = await plugin.resolve(ActionKind.MODEL, 'gemini-2.5-flash-image')
 
-    assert action is not None
-    assert _custom_options(action) == to_json_schema(GeminiImageConfig)
+    assert isinstance(action, Action)
+    assert _custom_options(action) == custom_options_schema(GeminiImageConfig)
     assert _request_config_type(action) is GeminiImageConfig
-    assert action._config_schema is GeminiImageConfig
+    assert action.config_schema is GeminiImageConfig
 
 
 @patch('genkit_google_genai._google.genai.client.Client')
@@ -301,7 +402,7 @@ async def test_googleai_resolve_types_family_config(
     plugin = GoogleAI(api_key='test-key')
     action = await plugin.resolve(ActionKind.MODEL, model_name)
 
-    assert action is not None
+    assert isinstance(action, Action)
     assert _request_config_type(action) is config_type
     assert action._config_schema is config_type
 
@@ -330,7 +431,7 @@ async def test_vertexai_resolve_types_family_config(
     plugin = VertexAI(project='test-project')
     action = await plugin.resolve(ActionKind.MODEL, model_name)
 
-    assert action is not None
+    assert isinstance(action, Action)
     assert _request_config_type(action) is config_type
     assert action._config_schema is config_type
 
@@ -345,6 +446,7 @@ async def test_vertexai_gemma_action_accepts_temperature_3(mock_list_models: Mag
     plugin = VertexAI(project='test-project')
     action = await plugin.resolve(ActionKind.MODEL, 'gemma-3-12b-it')
     assert action is not None
+    assert isinstance(action, Action)
 
     with patch('genkit_google_genai._google.GeminiModel.generate', new_callable=AsyncMock) as mock_generate:
         await action.run({
@@ -365,11 +467,12 @@ async def test_veo_start_types_family_config(mock_list_models: MagicMock, mock_c
     mock_list_models.return_value = GenaiModels()
 
     for plugin, name in (
-        (GoogleAI(api_key='test-key'), 'veo-3.0-generate-001'),
-        (VertexAI(project='test-project'), 'veo-3.0-generate-001'),
+        (GoogleAI(api_key='test-key'), 'veo-3.1-generate-preview'),
+        (VertexAI(project='test-project'), 'veo-3.1-generate-001'),
     ):
-        action = await plugin.resolve(ActionKind.BACKGROUND_MODEL, name)
-        assert action is not None
+        action_model = await plugin.resolve(ActionKind.BACKGROUND_MODEL, name)
+        assert isinstance(action_model, BackgroundModel)
+        action = action_model.start_action
         assert _request_config_type(action) is VeoConfig
         assert action._config_schema is VeoConfig
 
@@ -399,7 +502,7 @@ async def test_veo_start_types_family_config(mock_list_models: MagicMock, mock_c
 @patch('genkit_google_genai._google._list_genai_models')
 @pytest.mark.asyncio
 async def test_veo_action_run_dumps_leftover_and_stamps(mock_list_models: MagicMock, mock_client: MagicMock) -> None:
-    """Action.run camelCase + leftover reaches generate_videos; start stamps the action key."""
+    """Action.run camelCase + extra reaches generate_videos; start stamps the action key."""
     mock_list_models.return_value = GenaiModels()
     op = MagicMock()
     op.name = 'operations/1'
@@ -407,12 +510,13 @@ async def test_veo_action_run_dumps_leftover_and_stamps(mock_list_models: MagicM
     mock_client.return_value.aio.models.generate_videos = AsyncMock(return_value=op)
 
     plugin = VertexAI(project='test-project')
-    action = await plugin.resolve(ActionKind.BACKGROUND_MODEL, 'veo-3.0-generate-001')
-    assert action is not None
+    action_model = await plugin.resolve(ActionKind.BACKGROUND_MODEL, 'veo-3.1-generate-001')
+    assert isinstance(action_model, BackgroundModel)
+    action = action_model.start_action
 
     started = await action.run({
         'messages': [{'role': 'user', 'content': [{'text': 'a cat walking'}]}],
-        'config': {'aspectRatio': '16:9', 'durationSeconds': 5, 'fooBar': 1},
+        'config': {'aspectRatio': '16:9', 'durationSeconds': 5, 'extra': {'parameters': {'fooBar': 1}}},
     })
 
     called = mock_client.return_value.aio.models.generate_videos.await_args
@@ -422,7 +526,7 @@ async def test_veo_action_run_dumps_leftover_and_stamps(mock_list_models: MagicM
     assert cfg.duration_seconds == 5
     assert cfg.http_options is not None
     assert cfg.http_options.extra_body == {'parameters': {'fooBar': 1}}
-    assert started.response.action == '/background-model/vertexai/veo-3.0-generate-001'
+    assert started.response.action == '/background-model/vertexai/veo-3.1-generate-001'
 
 
 @patch('genkit_google_genai._google.genai.client.Client')
@@ -433,8 +537,9 @@ async def test_veo_action_run_rejects_bad_duration(mock_list_models: MagicMock, 
     mock_list_models.return_value = GenaiModels()
 
     plugin = VertexAI(project='test-project')
-    action = await plugin.resolve(ActionKind.BACKGROUND_MODEL, 'veo-3.0-generate-001')
-    assert action is not None
+    action_model = await plugin.resolve(ActionKind.BACKGROUND_MODEL, 'veo-3.1-generate-001')
+    assert isinstance(action_model, BackgroundModel)
+    action = action_model.start_action
 
     with pytest.raises(GenkitError) as exc_info:
         await action.run({
@@ -454,7 +559,10 @@ async def test_veo_check_is_typed(mock_list_models: MagicMock, mock_client: Magi
     mock_list_models.return_value = GenaiModels()
 
     plugin = VertexAI(project='test-project')
-    action = await plugin.resolve(ActionKind.CHECK_OPERATION, 'veo-3.0-generate-001/check')
+    # The registry files check with the start action; the plugin resolves only the start key.
+    action = await Genkit(plugins=[plugin])._registry.resolve_action_by_key(
+        '/check-operation/vertexai/veo-3.1-generate-001/check'
+    )
     assert action is not None
     hints = get_type_hints(action._fn)  # noqa: SLF001
     assert hints['op'] is Operation
@@ -532,16 +640,121 @@ async def test_list_actions_never_advertise_imagen(mock_client: MagicMock, backe
 @patch('genkit_google_genai._google.genai.client.Client')
 @patch('genkit_google_genai._google._list_genai_models')
 @pytest.mark.asyncio
+async def test_vertexai_veo_listing_has_input_schema(mock_list_models: MagicMock, mock_client: MagicMock) -> None:
+    """A listed Veo model carries ModelRequest[VeoConfig] as input_schema and Operation as output_schema."""
+    catalog = GenaiModels()
+    catalog.veo = ['veo-3.1-generate-001']
+    mock_list_models.return_value = catalog
+
+    listed = await VertexAI(project='test-project').list_actions()
+
+    [veo] = [a for a in listed if a.name == 'vertexai/veo-3.1-generate-001']
+    assert veo.kind == ActionKind.BACKGROUND_MODEL
+    assert veo.input_schema == to_json_schema(ModelRequest[VeoConfig])
+    assert veo.output_schema == to_json_schema(Operation)
+
+
+@patch('genkit_google_genai._google.genai.client.Client')
+@patch('genkit_google_genai._google._list_genai_models')
+@pytest.mark.asyncio
 async def test_googleai_resolve_embedder(mock_list_models: MagicMock, mock_client: MagicMock) -> None:
-    """Test GoogleAI plugin resolves embedder actions."""
+    """GoogleAI and VertexAI embedder actions declare EmbeddingConfig and backend-specific Dev UI customOptions."""
     mock_list_models.return_value = GenaiModels()
 
-    plugin = GoogleAI(api_key='test-key')
-    action = await plugin.resolve(ActionKind.EMBEDDER, 'gemini-embedding-001')
+    google_plugin = GoogleAI(api_key='test-key')
+    google_action = await google_plugin.resolve(ActionKind.EMBEDDER, 'gemini-embedding-001')
 
-    assert action is not None
-    assert action.kind == ActionKind.EMBEDDER
-    assert action.name == 'googleai/gemini-embedding-001'
+    assert isinstance(google_action, Action)
+    assert google_action.kind == ActionKind.EMBEDDER
+    assert google_action.name == 'googleai/gemini-embedding-001'
+    assert google_action.config_schema is EmbeddingConfig
+    assert _request_config_type(google_action) is EmbeddingConfig
+    google_embed_meta = cast('dict[str, object]', google_action.metadata['embedder'])
+    google_schema = cast('dict[str, object]', google_embed_meta['customOptions'])
+    google_props = cast('dict[str, dict[str, object]]', google_schema['properties'])
+    assert 'taskType' in google_props
+    assert 'mimeType' not in google_props
+    assert 'autoTruncate' not in google_props
+    assert all('default' not in prop for prop in google_props.values())
+
+    vertex_plugin = VertexAI(project='test-project', location='us-central1')
+    vertex_action = await vertex_plugin.resolve(ActionKind.EMBEDDER, 'text-embedding-005')
+
+    assert isinstance(vertex_action, Action)
+    assert vertex_action.config_schema is EmbeddingConfig
+    assert _request_config_type(vertex_action) is EmbeddingConfig
+    vertex_embed_meta = cast('dict[str, object]', vertex_action.metadata['embedder'])
+    vertex_schema = cast('dict[str, object]', vertex_embed_meta['customOptions'])
+    vertex_props = cast('dict[str, dict[str, object]]', vertex_schema['properties'])
+    assert 'mimeType' in vertex_props
+    assert 'autoTruncate' in vertex_props
+    assert all('default' not in prop for prop in vertex_props.values())
+
+
+@patch('genkit_google_genai._google.genai.client.Client')
+@patch('genkit_google_genai._google._list_genai_models')
+@pytest.mark.asyncio
+async def test_embed_applies_a_typed_ref_config(mock_list_models: MagicMock, mock_client: MagicMock) -> None:
+    """ai.embed() merges a typed ref config (including version) into the API call."""
+    mock_list_models.return_value = GenaiModels()
+    embed_content = AsyncMock(
+        return_value=genai_types.EmbedContentResponse(embeddings=[genai_types.ContentEmbedding(values=[0.5])])
+    )
+    mock_client.return_value.aio.models.embed_content = embed_content
+    ai = Genkit(plugins=[GoogleAI(api_key='test-key')])
+    ref = GoogleAI.embedder(
+        'gemini-embedding-001',
+        config=EmbeddingConfig(
+            task_type='RETRIEVAL_QUERY',
+            output_dimensionality=256,
+            version='gemini-embedding-2',
+        ),
+    )
+
+    embeddings = await ai.embed(embedder=ref, content='hello')
+
+    call = embed_content.await_args
+    assert call is not None
+    assert call.kwargs['model'] == 'gemini-embedding-2'
+    assert call.kwargs['config'].task_type == 'RETRIEVAL_QUERY'
+    assert call.kwargs['config'].output_dimensionality == 256
+    assert [e.embedding for e in embeddings] == [[0.5]]
+
+
+@patch('genkit_google_genai._google.genai.client.Client')
+@patch('genkit_google_genai._google._list_genai_models')
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'call_config',
+    [
+        EmbeddingConfig(task_type='RETRIEVAL_QUERY'),
+        {'task_type': 'RETRIEVAL_QUERY'},
+        {'taskType': 'RETRIEVAL_QUERY'},
+    ],
+    ids=['typed_call', 'snake_dict_call', 'camel_dict_call'],
+)
+async def test_embed_call_config_overrides_the_ref_config_in_either_spelling(
+    mock_list_models: MagicMock,
+    mock_client: MagicMock,
+    call_config: EmbeddingConfig | dict[str, object],
+) -> None:
+    """A per-call EmbeddingConfig or dict (snake_case or camelCase) overrides the ref's EmbeddingConfig."""
+    mock_list_models.return_value = GenaiModels()
+    embed_content = AsyncMock(
+        return_value=genai_types.EmbedContentResponse(embeddings=[genai_types.ContentEmbedding(values=[0.5])])
+    )
+    mock_client.return_value.aio.models.embed_content = embed_content
+    ai = Genkit(plugins=[GoogleAI(api_key='test-key')])
+    ref = GoogleAI.embedder(
+        'gemini-embedding-001',
+        config=EmbeddingConfig(task_type='RETRIEVAL_DOCUMENT'),
+    )
+
+    await ai.embed(embedder=ref, content='hello', config=call_config)
+
+    call = embed_content.await_args
+    assert call is not None
+    assert call.kwargs['config'].task_type == 'RETRIEVAL_QUERY'
 
 
 @patch('genkit_google_genai._google.genai.client.Client')
@@ -566,9 +779,108 @@ async def test_vertexai_resolve_model(mock_list_models: MagicMock, mock_client: 
     plugin = VertexAI(project='test-project')
     action = await plugin.resolve(ActionKind.MODEL, 'gemini-2.0-flash')
 
-    assert action is not None
+    assert isinstance(action, Action)
     assert action.kind == ActionKind.MODEL
     assert action.name == 'vertexai/gemini-2.0-flash'
+
+
+@patch('genkit_google_genai._google.genai.client.Client')
+@patch('genkit_google_genai._google._list_genai_models')
+@pytest.mark.asyncio
+async def test_vertexai_resolve_virtual_try_on_model(mock_list_models: MagicMock, mock_client: MagicMock) -> None:
+    """Virtual Try-On resolves to its own MODEL action, not the Gemini path."""
+    mock_list_models.return_value = GenaiModels()
+
+    plugin = VertexAI(project='test-project')
+    action = await plugin.resolve(ActionKind.MODEL, 'virtual-try-on-001')
+
+    assert isinstance(action, Action)
+    assert action.kind == ActionKind.MODEL
+    assert action.name == 'vertexai/virtual-try-on-001'
+    assert _request_config_type(action) is VirtualTryOnConfig
+
+
+@patch('genkit_google_genai._google.genai.client.Client')
+@patch('genkit_google_genai._google._list_genai_models')
+@pytest.mark.asyncio
+async def test_virtual_try_on_is_vertex_only(mock_list_models: MagicMock, mock_client: MagicMock) -> None:
+    """Google AI has no Virtual Try-On backend, so it neither resolves nor lists it."""
+    mock_list_models.return_value = GenaiModels()
+
+    plugin = GoogleAI(api_key='test-key')
+
+    assert await plugin.resolve(ActionKind.MODEL, 'virtual-try-on-001') is None
+    assert not [a for a in await plugin.list_actions() if 'virtual-try-on' in a.name]
+
+
+@patch('genkit_google_genai._google.genai.client.Client')
+@patch('genkit_google_genai._google._list_genai_models')
+@pytest.mark.asyncio
+async def test_vertexai_registers_virtual_try_on_without_discovery(
+    mock_list_models: MagicMock, mock_client: MagicMock
+) -> None:
+    """The curated catalog registers and advertises the model even when discovery is empty."""
+    mock_list_models.return_value = GenaiModels()
+
+    plugin = VertexAI(project='test-project')
+    actions = await plugin.init()
+    metadata = await plugin.list_actions()
+
+    registered = [a for a in actions if 'virtual-try-on' in a.name]
+    assert [a.name for a in registered] == ['vertexai/virtual-try-on-001']
+    assert registered[0].kind == ActionKind.MODEL
+
+    advertised = [a for a in metadata if 'virtual-try-on' in a.name]
+    assert [a.name for a in advertised] == ['vertexai/virtual-try-on-001']
+    assert isinstance(advertised[0], Action)
+    assert advertised[0].kind == ActionKind.MODEL
+
+
+@patch('genkit_google_genai._models._virtual_try_on.genai.Client')
+@patch('genkit_google_genai._google.genai.client.Client')
+@patch('genkit_google_genai._google._list_genai_models')
+@pytest.mark.asyncio
+async def test_virtual_try_on_generate_applies_context_secret(
+    mock_list_models: MagicMock,
+    mock_client: MagicMock,
+    mock_try_on_client: MagicMock,
+) -> None:
+    """A tenant key on context.secrets reaches a request-scoped Vertex client, not the plugin one."""
+    mock_list_models.return_value = GenaiModels()
+    request_client = mock_try_on_client.return_value
+    request_client.aio.models.recontext_image = AsyncMock(
+        return_value=genai_types.RecontextImageResponse(
+            generated_images=[
+                genai_types.GeneratedImage(image=genai_types.Image(gcs_uri='gs://out/1.png', mime_type='image/png'))
+            ]
+        )
+    )
+    ai = Genkit(plugins=[VertexAI(project='plugin-project')])
+
+    response = await ai.generate(
+        model='vertexai/virtual-try-on-001',
+        messages=[
+            Message(
+                role=Role.USER,
+                content=[
+                    Part.from_media('gs://in/person.png', metadata={'type': 'personImage'}),
+                    Part.from_media('gs://in/shirt.png', metadata={'type': 'productImage'}),
+                ],
+            )
+        ],
+        context={'secrets': {'api_key': 'tenant-key'}},
+    )
+
+    kwargs = mock_try_on_client.call_args.kwargs
+    assert kwargs['api_key'] == 'tenant-key'
+    assert kwargs['vertexai'] is True
+    assert 'project' not in kwargs
+    mock_client.return_value.aio.models.recontext_image.assert_not_called()
+    request_client.aio.models.recontext_image.assert_awaited_once()
+    assert response.message is not None
+    media = response.message.content[0].media
+    assert media is not None
+    assert media.url == 'gs://out/1.png'
 
 
 @patch('genkit_google_genai._google.genai.client.Client')
@@ -577,7 +889,6 @@ async def test_vertexai_resolve_model(mock_list_models: MagicMock, mock_client: 
 @pytest.mark.parametrize(
     'model_id',
     [
-        'virtual-try-on-001',
         'imagegeneration@006',
         'imagetext@001',
         'imagen-3.0-generate-002',
@@ -638,7 +949,7 @@ async def test_googleai_resolve_veo_as_model_returns_none(mock_list_models: Magi
     mock_list_models.return_value = GenaiModels()
 
     plugin = GoogleAI(api_key='test-key')
-    action = await plugin.resolve(ActionKind.MODEL, 'veo-3.0-generate-001')
+    action = await plugin.resolve(ActionKind.MODEL, 'veo-3.1-generate-preview')
 
     assert action is None
 
@@ -651,7 +962,7 @@ async def test_vertexai_resolve_veo_as_model_returns_none(mock_list_models: Magi
     mock_list_models.return_value = GenaiModels()
 
     plugin = VertexAI(project='test-project')
-    action = await plugin.resolve(ActionKind.MODEL, 'veo-3.0-generate-001')
+    action = await plugin.resolve(ActionKind.MODEL, 'veo-3.1-generate-001')
 
     assert action is None
 
@@ -664,11 +975,35 @@ async def test_resolve_model_finds_veo_as_background(mock_list_models: MagicMock
     mock_list_models.return_value = GenaiModels()
 
     ai = Genkit(plugins=[GoogleAI(api_key='test-key')])
-    action = await ai.registry.resolve_model('googleai/veo-3.0-generate-001')
+    action = await ai._registry.resolve_model('googleai/veo-3.1-generate-preview')
 
     assert action is not None
     assert action.kind == ActionKind.BACKGROUND_MODEL
-    assert action.name == 'googleai/veo-3.0-generate-001'
+    assert action.name == 'googleai/veo-3.1-generate-preview'
+
+
+@patch('genkit_google_genai._google.genai.client.Client')
+@patch('genkit_google_genai._google._list_genai_models')
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('make_plugin', 'name'),
+    [
+        (lambda: GoogleAI(api_key='test-key'), 'googleai/veo-2.0-generate-001'),
+        (lambda: VertexAI(project='test-project'), 'vertexai/veo-3.0-generate-001'),
+    ],
+)
+async def test_resolve_model_finds_veo_outside_the_catalog(
+    mock_list_models: MagicMock, mock_client: MagicMock, make_plugin: Callable[[], GoogleAI | VertexAI], name: str
+) -> None:
+    """Veo routing is the ``veo-`` prefix, so an id the catalog no longer lists still resolves."""
+    mock_list_models.return_value = GenaiModels()
+
+    ai = Genkit(plugins=[make_plugin()])
+    action = await ai._registry.resolve_model(name)
+
+    assert action is not None
+    assert action.kind == ActionKind.BACKGROUND_MODEL
+    assert action.name == name
 
 
 @patch('genkit_google_genai._models._veo.genai.Client')
@@ -694,7 +1029,7 @@ async def test_generate_and_check_operation_apply_veo_context_and_config(
     context = {'secrets': {'api_key': 'tenant-key'}}
 
     operation = await ai.generate_operation(
-        model='googleai/veo-3.0-generate-001',
+        model='googleai/veo-3.1-generate-preview',
         prompt='a cat walking',
         config={'aspectRatio': '16:9', 'baseUrl': 'https://request.example', 'apiVersion': 'v1'},
         context=context,
@@ -731,18 +1066,20 @@ async def test_vertexai_resolve_veo_background_model(mock_list_models: MagicMock
     mock_list_models.return_value = GenaiModels()
 
     plugin = VertexAI(project='test-project')
-    start = await plugin.resolve(ActionKind.BACKGROUND_MODEL, 'veo-3.0-generate-001')
-    check = await plugin.resolve(ActionKind.CHECK_OPERATION, 'veo-3.0-generate-001/check')
+    start = await plugin.resolve(ActionKind.BACKGROUND_MODEL, 'veo-3.1-generate-001')
+    check = await Genkit(plugins=[plugin])._registry.resolve_action_by_key(
+        '/check-operation/vertexai/veo-3.1-generate-001/check'
+    )
 
     assert start is not None
     assert start.kind == ActionKind.BACKGROUND_MODEL
-    assert start.name == 'vertexai/veo-3.0-generate-001'
+    assert start.name == 'vertexai/veo-3.1-generate-001'
     model_meta = cast('dict[str, object]', start.metadata['model'])
     supports = cast('dict[str, object]', model_meta['supports'])
     assert supports['longRunning'] is True
     assert check is not None
     assert check.kind == ActionKind.CHECK_OPERATION
-    assert check.name == 'vertexai/veo-3.0-generate-001/check'
+    assert check.name == 'vertexai/veo-3.1-generate-001/check'
 
 
 @patch('genkit_google_genai._google.create_vertex_evaluators')
@@ -754,40 +1091,53 @@ async def test_vertexai_init_registers_veo_as_background(
 ) -> None:
     """Vertex init registers Veo start/check, never a blocking MODEL action."""
     models = GenaiModels()
-    models.veo = ['veo-3.0-generate-001']
+    models.veo = ['veo-3.1-generate-001']
     mock_list_models.return_value = models
     mock_evaluators.return_value = []
 
     plugin = VertexAI(project='test-project')
     actions = await plugin.init()
 
-    veo_actions = [a for a in actions if 'veo' in a.name]
-    assert {a.kind for a in veo_actions} == {ActionKind.BACKGROUND_MODEL, ActionKind.CHECK_OPERATION}
-    assert not any(a.kind == ActionKind.MODEL for a in veo_actions)
+    # init returns the BackgroundModel itself; the registry files start + check.
+    veo = [a for a in actions if 'veo' in a.name]
+    assert len(veo) == 1
+    assert isinstance(veo[0], BackgroundModel)
+    assert {a.kind for a in veo[0].actions} == {ActionKind.BACKGROUND_MODEL, ActionKind.CHECK_OPERATION}
 
 
 @patch('genkit_google_genai._google.genai.client.Client')
 @patch('genkit_google_genai._google._list_genai_models')
 @pytest.mark.asyncio
-async def test_list_actions_advertises_veo_as_background(mock_list_models: MagicMock, mock_client: MagicMock) -> None:
-    """Both plugins list Veo with the kind that resolve() actually serves."""
+@pytest.mark.parametrize(
+    ('backend', 'veo_id'),
+    [
+        ('googleai', 'veo-3.1-generate-preview'),
+        ('vertexai', 'veo-3.1-generate-001'),
+    ],
+)
+async def test_list_actions_advertises_veo_as_background(
+    mock_list_models: MagicMock, mock_client: MagicMock, backend: str, veo_id: str
+) -> None:
+    """Each plugin lists its own Veo id with the kind that resolve() actually serves."""
     models = GenaiModels()
-    models.veo = ['veo-3.0-generate-001']
+    models.veo = [veo_id]
     mock_list_models.return_value = models
 
-    googleai_actions = await GoogleAI(api_key='test-key').list_actions()
-    vertexai_actions = await VertexAI(project='test-project').list_actions()
+    if backend == 'googleai':
+        plugin: GoogleAI | VertexAI = GoogleAI(api_key='test-key')
+    else:
+        plugin = VertexAI(project='test-project')
+    actions = await plugin.list_actions()
 
-    for actions, plugin_name in ((googleai_actions, 'googleai'), (vertexai_actions, 'vertexai')):
-        veo_entries = [a for a in actions if 'veo' in a.name]
-        assert len(veo_entries) == 1
-        assert veo_entries[0].name == f'{plugin_name}/veo-3.0-generate-001'
-        assert veo_entries[0].action_type == ActionKind.BACKGROUND_MODEL
+    veo_entries = [a for a in actions if 'veo' in a.name]
+    assert len(veo_entries) == 1
+    assert veo_entries[0].name == f'{backend}/{veo_id}'
+    assert veo_entries[0].kind == ActionKind.BACKGROUND_MODEL
 
 
 @pytest.mark.asyncio
 async def test_list_genai_models_vertex_skips_substring_veo_and_retired_image() -> None:
-    """Discovery buckets on the ``veo-`` prefix, not a ``veo`` substring."""
+    """Discovery buckets on the ``veo-`` prefix, not a ``veo`` substring, and skips ids served from curated lists."""
 
     def _model(name: str) -> MagicMock:
         item = MagicMock()
@@ -799,7 +1149,7 @@ async def test_list_genai_models_vertex_skips_substring_veo_and_retired_image() 
     async def model_pager() -> AsyncIterator[MagicMock]:
         for model in [
             _model('publishers/google/models/gemini-2.5-flash'),
-            _model('publishers/google/models/veo-3.0-generate-001'),
+            _model('publishers/google/models/veo-3.1-generate-001'),
             _model('publishers/google/models/braveo-lab'),
             _model('publishers/google/models/imagegeneration@006'),
             _model('publishers/google/models/virtual-try-on-001'),
@@ -815,7 +1165,7 @@ async def test_list_genai_models_vertex_skips_substring_veo_and_retired_image() 
     assert vars(catalog) == {
         'gemini': ['gemini-2.5-flash'],
         'embedders': [],
-        'veo': ['veo-3.0-generate-001'],
+        'veo': ['veo-3.1-generate-001'],
     }
 
 
@@ -839,23 +1189,26 @@ async def test_list_genai_models_async_does_not_block_event_loop() -> None:
 @patch('genkit_google_genai._google.genai.client.Client')
 @patch('genkit_google_genai._google._list_genai_models')
 @pytest.mark.asyncio
-async def test_veo_start_stamps_background_action_key(mock_list_models: MagicMock, mock_client: MagicMock) -> None:
+async def test_veo_start_stamps_operation_action_key(mock_list_models: MagicMock, mock_client: MagicMock) -> None:
     """Start and check stamp ``/background-model/{name}`` so a later check can resolve."""
     mock_list_models.return_value = GenaiModels()
     plugin = VertexAI(project='test-project')
-    start = await plugin.resolve(ActionKind.BACKGROUND_MODEL, 'veo-3.0-generate-001')
-    check = await plugin.resolve(ActionKind.CHECK_OPERATION, 'veo-3.0-generate-001/check')
-    assert start is not None
+    start_model = await plugin.resolve(ActionKind.BACKGROUND_MODEL, 'veo-3.1-generate-001')
+    assert isinstance(start_model, BackgroundModel)
+    start = start_model.start_action
+    check = await Genkit(plugins=[plugin])._registry.resolve_action_by_key(
+        '/check-operation/vertexai/veo-3.1-generate-001/check'
+    )
     assert check is not None
 
     request = ModelRequest(messages=[Message(role=Role.USER, content=[Part.from_text('a clip')])])
     with patch.object(VeoModel, 'start', new=AsyncMock(return_value=Operation(id='ops/1'))):
         started = await start.run(request)
-    assert started.response.action == '/background-model/vertexai/veo-3.0-generate-001'
+    assert started.response.action == '/background-model/vertexai/veo-3.1-generate-001'
 
     with patch.object(VeoModel, 'check', new=AsyncMock(return_value=Operation(id='ops/1'))):
         checked = await check.run(Operation(id='ops/1'))
-    assert checked.response.action == '/background-model/vertexai/veo-3.0-generate-001'
+    assert checked.response.action == '/background-model/vertexai/veo-3.1-generate-001'
 
 
 @patch('genkit_google_genai._google.genai.client.Client')
@@ -921,7 +1274,7 @@ async def test_generate_googleai_model_resolves_unchanged(mock_list_models: Magi
     ai = Genkit(plugins=[GoogleAI(api_key='test-key')])
 
     response = await ai.generate(model='googleai/gemini-2.5-flash', prompt='hi')
-    action = await ai.registry.resolve_action(ActionKind.MODEL, 'googleai/gemini-2.5-flash')
+    action = await ai.lookup_model('googleai/gemini-2.5-flash')
 
     assert response.text == 'hello'
     sent = mock_client.return_value.aio.models.generate_content.await_args
@@ -971,7 +1324,7 @@ async def test_generate_vertexai_tuned_endpoint_keeps_endpoints_segment(
     ai = Genkit(plugins=[VertexAI(project='test-project', location='us-central1')])
 
     response = await ai.generate(model='vertexai/endpoints/123', prompt='hi')
-    action = await ai.registry.resolve_action(ActionKind.MODEL, 'vertexai/endpoints/123')
+    action = await ai.lookup_model('vertexai/endpoints/123')
 
     assert response.text == 'tuned'
     sent = mock_client.return_value.aio.models.generate_content.await_args
@@ -1008,11 +1361,11 @@ async def test_generate_operation_googleai_veo_handle_has_one_prefix(
     ai = Genkit(plugins=[GoogleAI(api_key='plugin-key')])
     context = {'secrets': {'api_key': 'tenant-key'}}
 
-    operation = await ai.generate_operation(model='googleai/veo-3.0-generate-001', prompt='a cat', context=context)
+    operation = await ai.generate_operation(model='googleai/veo-3.1-generate-preview', prompt='a cat', context=context)
     checked = await ai.check_operation(operation, context=context)
 
-    assert operation.action == '/background-model/googleai/veo-3.0-generate-001'
-    assert checked.action == '/background-model/googleai/veo-3.0-generate-001'
+    assert operation.action == '/background-model/googleai/veo-3.1-generate-preview'
+    assert checked.action == '/background-model/googleai/veo-3.1-generate-preview'
     assert checked.id == 'operations/1'
 
 
@@ -1028,11 +1381,152 @@ async def test_check_operation_saved_veo_handle_checks_on_a_fresh_app(
     """A Veo handle saved as `/background-model/googleai/veo-…` checks on a new `Genkit` that never started it."""
     mock_list_models.return_value = GenaiModels()
     request_client = _pending_veo_client(mock_veo_client)
-    saved = Operation(id='operations/1', done=False, action='/background-model/googleai/veo-3.0-generate-001')
+    saved = Operation(id='operations/1', done=False, action='/background-model/googleai/veo-3.1-generate-preview')
     ai = Genkit(plugins=[GoogleAI(api_key='plugin-key')])
 
     checked = await ai.check_operation(saved, context={'secrets': {'api_key': 'tenant-key'}})
 
     assert checked.id == 'operations/1'
-    assert checked.action == '/background-model/googleai/veo-3.0-generate-001'
+    assert checked.action == '/background-model/googleai/veo-3.1-generate-preview'
     request_client.aio.operations.get.assert_awaited_once()
+
+
+@patch('genkit_google_genai._google.genai.client.Client')
+@patch('genkit_google_genai._google._list_genai_models')
+@pytest.mark.asyncio
+async def test_embed_call_config_keeps_the_ref_fields_it_does_not_set(
+    mock_list_models: MagicMock, mock_client: MagicMock
+) -> None:
+    """A per-call config overrides only the fields it names; the ref's other settings still reach the call."""
+    mock_list_models.return_value = GenaiModels()
+    embed_content = AsyncMock(
+        return_value=genai_types.EmbedContentResponse(embeddings=[genai_types.ContentEmbedding(values=[0.5])])
+    )
+    mock_client.return_value.aio.models.embed_content = embed_content
+    ai = Genkit(plugins=[GoogleAI(api_key='test-key')])
+    ref = GoogleAI.embedder(
+        'gemini-embedding-001',
+        config=EmbeddingConfig(output_dimensionality=256, version='gemini-embedding-2'),
+    )
+
+    await ai.embed(embedder=ref, content='hello', config={'taskType': 'RETRIEVAL_QUERY'})
+
+    call = embed_content.await_args
+    assert call is not None
+    assert call.kwargs['model'] == 'gemini-embedding-2'
+    assert call.kwargs['config'].task_type == 'RETRIEVAL_QUERY'
+    assert call.kwargs['config'].output_dimensionality == 256
+
+
+@patch('genkit_google_genai._google.genai.client.Client')
+@patch('genkit_google_genai._google._list_genai_models')
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'call_config',
+    [
+        {'task_type': None},
+        {'taskType': None},
+        EmbeddingConfig(task_type=None),
+    ],
+    ids=['snake_dict_none', 'camel_dict_none', 'typed_none'],
+)
+async def test_embed_call_config_explicit_none_clears_ref_field(
+    mock_list_models: MagicMock,
+    mock_client: MagicMock,
+    call_config: EmbeddingConfig | dict[str, object],
+) -> None:
+    """An explicit None in call config clears the field from the ref while preserving untouched ref fields."""
+    mock_list_models.return_value = GenaiModels()
+    embed_content = AsyncMock(
+        return_value=genai_types.EmbedContentResponse(embeddings=[genai_types.ContentEmbedding(values=[0.5])])
+    )
+    mock_client.return_value.aio.models.embed_content = embed_content
+    ai = Genkit(plugins=[GoogleAI(api_key='test-key')])
+    ref = GoogleAI.embedder(
+        'gemini-embedding-001',
+        config=EmbeddingConfig(task_type='RETRIEVAL_DOCUMENT', output_dimensionality=256),
+    )
+
+    await ai.embed(embedder=ref, content='hello', config=call_config)
+
+    call = embed_content.await_args
+    assert call is not None
+    assert call.kwargs['config'].task_type is None
+    assert call.kwargs['config'].output_dimensionality == 256
+
+
+@patch('genkit_google_genai._google.genai.client.Client')
+@patch('genkit_google_genai._google._list_genai_models')
+@pytest.mark.asyncio
+async def test_embed_rejects_duplicate_spellings_in_one_call_dict(
+    mock_list_models: MagicMock, mock_client: MagicMock
+) -> None:
+    """Passing both snake_case and camelCase for the same setting in one call dict raises INVALID_ARGUMENT."""
+    mock_list_models.return_value = GenaiModels()
+    embed_content = AsyncMock()
+    mock_client.return_value.aio.models.embed_content = embed_content
+    ai = Genkit(plugins=[GoogleAI(api_key='test-key')])
+
+    with pytest.raises(GenkitError, match='are the same setting; pass one') as exc_info:
+        await ai.embed(
+            embedder=GoogleAI.embedder('gemini-embedding-001'),
+            content='hello',
+            config={'task_type': 'RETRIEVAL_QUERY', 'taskType': 'CLUSTERING'},
+        )
+
+    assert exc_info.value.status == 'INVALID_ARGUMENT'
+    embed_content.assert_not_awaited()
+
+
+@patch('genkit_google_genai._google.genai.client.Client')
+@patch('genkit_google_genai._google._list_genai_models')
+@pytest.mark.asyncio
+async def test_embed_rejects_wrong_config_class_at_call_time(
+    mock_list_models: MagicMock, mock_client: MagicMock
+) -> None:
+    """Passing a non-EmbeddingConfig BaseModel to ai.embed(config=...) raises INVALID_ARGUMENT."""
+    mock_list_models.return_value = GenaiModels()
+    embed_content = AsyncMock()
+    mock_client.return_value.aio.models.embed_content = embed_content
+    ai = Genkit(plugins=[GoogleAI(api_key='test-key')])
+
+    with pytest.raises(GenkitError, match='EmbeddingConfig') as exc_info:
+        await ai.embed(
+            embedder=GoogleAI.embedder('gemini-embedding-001'),
+            content='hello',
+            config=GeminiConfig(temperature=0.5),
+        )
+
+    assert exc_info.value.status == 'INVALID_ARGUMENT'
+    embed_content.assert_not_awaited()
+
+
+@patch('genkit_google_genai._google.genai.client.Client')
+@patch('genkit_google_genai._google._list_genai_models')
+@pytest.mark.asyncio
+async def test_embedder_action_run_validates_embed_request_options(
+    mock_list_models: MagicMock, mock_client: MagicMock
+) -> None:
+    """Calling embed_action.run(EmbedRequest(...)) directly validates options into EmbeddingConfig."""
+    mock_list_models.return_value = GenaiModels()
+    embed_content = AsyncMock(
+        return_value=genai_types.EmbedContentResponse(embeddings=[genai_types.ContentEmbedding(values=[0.5])])
+    )
+    mock_client.return_value.aio.models.embed_content = embed_content
+    plugin = GoogleAI(api_key='test-key')
+    action = await plugin.resolve(ActionKind.EMBEDDER, 'gemini-embedding-001')
+    assert isinstance(action, Action)
+
+    result = await action.run(
+        EmbedRequest(
+            input=[Document.from_text('hello')],
+            options={'taskType': 'RETRIEVAL_QUERY', 'outputDimensionality': 128},
+        )
+    )
+
+    assert isinstance(result.response, EmbedResponse)
+    assert [e.embedding for e in result.response.embeddings] == [[0.5]]
+    call = embed_content.await_args
+    assert call is not None
+    assert call.kwargs['config'].task_type == 'RETRIEVAL_QUERY'
+    assert call.kwargs['config'].output_dimensionality == 128

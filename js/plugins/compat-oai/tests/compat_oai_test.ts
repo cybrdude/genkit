@@ -25,6 +25,7 @@ import {
 } from '@jest/globals';
 import type {
   GenerateRequest,
+  GenerateResponseChunkData,
   GenerateResponseData,
   MessageData,
   Part,
@@ -37,6 +38,7 @@ import type {
   ChatCompletionMessageToolCall,
   ChatCompletionRole,
 } from 'openai/resources/index.mjs';
+import { defineCompatOpenAIEmbedder } from '../src/embedder';
 import {
   ModelRequestBuilder,
   fromOpenAIChoice,
@@ -237,6 +239,86 @@ describe('toOpenAiMessages', () => {
               },
             },
           ],
+        },
+      ],
+    },
+    {
+      should: 'keep text alongside tool request content',
+      inputMessages: [
+        {
+          role: 'model',
+          content: [
+            { text: 'Let me look that up.' },
+            {
+              toolRequest: {
+                ref: 'call_1',
+                name: 'lookup',
+                input: {},
+              },
+            },
+          ],
+        },
+      ],
+      expectedOutput: [
+        {
+          role: 'assistant',
+          content: 'Let me look that up.',
+          tool_calls: [
+            {
+              id: 'call_1',
+              type: 'function',
+              function: { name: 'lookup', arguments: '{}' },
+            },
+          ],
+        },
+      ],
+    },
+    {
+      should: 'echo reasoning alongside tool request content',
+      inputMessages: [
+        {
+          role: 'model',
+          content: [
+            { reasoning: 'I should call the tool.' },
+            { text: 'Let me look that up.' },
+            {
+              toolRequest: {
+                ref: 'call_1',
+                name: 'lookup',
+                input: {},
+              },
+            },
+          ],
+        },
+      ],
+      expectedOutput: [
+        {
+          role: 'assistant',
+          content: 'Let me look that up.',
+          reasoning_content: 'I should call the tool.',
+          tool_calls: [
+            {
+              id: 'call_1',
+              type: 'function',
+              function: { name: 'lookup', arguments: '{}' },
+            },
+          ],
+        },
+      ],
+    },
+    {
+      should: 'echo reasoning on a text-only assistant message',
+      inputMessages: [
+        {
+          role: 'model',
+          content: [{ reasoning: 'Simple greeting.' }, { text: 'Hi there!' }],
+        },
+      ],
+      expectedOutput: [
+        {
+          role: 'assistant',
+          content: 'Hi there!',
+          reasoning_content: 'Simple greeting.',
         },
       ],
     },
@@ -489,6 +571,7 @@ describe('fromOpenAiChoice', () => {
         message: {
           role: 'model',
           content: [
+            { text: 'Tool call' },
             {
               toolRequest: {
                 name: 'exampleTool',
@@ -540,6 +623,69 @@ describe('fromOpenAiChoice', () => {
         message: {
           role: 'model',
           content: [{ reasoning: 'Let me think...' }, { text: 'Final answer' }],
+        },
+      },
+    },
+    {
+      should: 'keep reasoning_content and content alongside tool_calls',
+      choice: {
+        index: 0,
+        message: {
+          role: 'assistant',
+          content: 'Let me look that up.',
+          reasoning_content: 'Need to call lookup.',
+          refusal: null,
+          tool_calls: [
+            {
+              id: 'ref123',
+              type: 'function',
+              function: { name: 'lookup', arguments: '{}' },
+            },
+          ],
+        } as any,
+        finish_reason: 'tool_calls',
+        logprobs: null,
+      },
+      expectedOutput: {
+        finishReason: 'stop',
+        message: {
+          role: 'model',
+          content: [
+            { reasoning: 'Need to call lookup.' },
+            { text: 'Let me look that up.' },
+            { toolRequest: { name: 'lookup', input: {}, ref: 'ref123' } },
+          ],
+        },
+      },
+    },
+    {
+      should: 'not parse preamble text as json when tool_calls are present',
+      jsonMode: true,
+      choice: {
+        index: 0,
+        message: {
+          role: 'assistant',
+          content: 'Let me look that up.',
+          refusal: null,
+          tool_calls: [
+            {
+              id: 'ref123',
+              type: 'function',
+              function: { name: 'lookup', arguments: '{}' },
+            },
+          ],
+        },
+        finish_reason: 'tool_calls',
+        logprobs: null,
+      },
+      expectedOutput: {
+        finishReason: 'stop',
+        message: {
+          role: 'model',
+          content: [
+            { text: 'Let me look that up.' },
+            { toolRequest: { name: 'lookup', input: {}, ref: 'ref123' } },
+          ],
         },
       },
     },
@@ -600,7 +746,7 @@ describe('fromOpenAiChunkChoice', () => {
       },
     },
     {
-      should: 'work with json',
+      should: 'emit a complete json delta as text in json mode',
       chunkChoice: {
         index: 0,
         delta: {
@@ -615,8 +761,23 @@ describe('fromOpenAiChunkChoice', () => {
         finishReason: 'unknown',
         message: {
           role: 'model',
-          content: [{ data: { json: 'test' } }],
+          content: [{ text: '{"json":"test"}' }],
         },
+      },
+    },
+    {
+      // OpenAI streams `{}` and `[]` as standalone tokens inside larger
+      // documents, so a delta that parses on its own must stay text.
+      should: 'emit a standalone empty object delta as text in json mode',
+      chunkChoice: {
+        index: 0,
+        delta: { role: 'assistant', content: '{}' },
+        finish_reason: null,
+      },
+      jsonMode: true,
+      expectedOutput: {
+        finishReason: 'unknown',
+        message: { role: 'model', content: [{ text: '{}' }] },
       },
     },
     {
@@ -643,6 +804,7 @@ describe('fromOpenAiChunkChoice', () => {
         message: {
           role: 'model',
           content: [
+            { text: 'Tool call' },
             {
               toolRequest: {
                 name: 'exampleTool',
@@ -653,6 +815,118 @@ describe('fromOpenAiChunkChoice', () => {
           ],
         },
         finishReason: 'stop',
+      },
+    },
+    {
+      should: 'emit a partial json fragment as text in json mode',
+      chunkChoice: {
+        index: 0,
+        delta: { role: 'assistant', content: '{"json"' },
+        finish_reason: null,
+      },
+      jsonMode: true,
+      expectedOutput: {
+        finishReason: 'unknown',
+        message: { role: 'model', content: [{ text: '{"json"' }] },
+      },
+    },
+    {
+      should: 'emit a scalar json fragment as text in json mode',
+      chunkChoice: {
+        index: 0,
+        delta: { role: 'assistant', content: '12' },
+        finish_reason: null,
+      },
+      jsonMode: true,
+      expectedOutput: {
+        finishReason: 'unknown',
+        message: { role: 'model', content: [{ text: '12' }] },
+      },
+    },
+    {
+      should: 'emit a preamble-only delta as text in json mode',
+      chunkChoice: {
+        index: 0,
+        delta: { role: 'assistant', content: 'Let me look' },
+        finish_reason: null,
+      },
+      jsonMode: true,
+      expectedOutput: {
+        finishReason: 'unknown',
+        message: { role: 'model', content: [{ text: 'Let me look' }] },
+      },
+    },
+    {
+      should: 'not parse text that accompanies tool calls in json mode',
+      chunkChoice: {
+        index: 0,
+        delta: {
+          role: 'assistant',
+          content: '{"not":"output"}',
+          tool_calls: [
+            {
+              index: 0,
+              id: 'ref123',
+              function: {
+                name: 'exampleTool',
+                arguments: JSON.stringify({ param: 'value' }),
+              },
+            },
+          ],
+        },
+        finish_reason: 'tool_calls',
+      },
+      jsonMode: true,
+      expectedOutput: {
+        finishReason: 'stop',
+        message: {
+          role: 'model',
+          content: [
+            { text: '{"not":"output"}' },
+            {
+              toolRequest: {
+                name: 'exampleTool',
+                input: { param: 'value' },
+                ref: 'ref123',
+              },
+            },
+          ],
+        },
+      },
+    },
+    {
+      should: 'work with tool calls only',
+      chunkChoice: {
+        index: 0,
+        delta: {
+          role: 'assistant',
+          tool_calls: [
+            {
+              index: 0,
+              id: 'ref123',
+              function: {
+                name: 'exampleTool',
+                arguments: JSON.stringify({ param: 'value' }),
+              },
+            },
+          ],
+        },
+        finish_reason: 'tool_calls',
+      },
+      expectedOutput: {
+        finishReason: 'stop',
+        message: {
+          role: 'model',
+          content: [
+            {
+              toolRequest: {
+                name: 'exampleTool',
+                input: { param: 'value' },
+                ref: 'ref123',
+              },
+            },
+          ],
+        },
       },
     },
     {
@@ -1500,6 +1774,130 @@ describe('toOpenAiRequestBody', () => {
       },
     });
   });
+
+  it('sets strict inside json_schema when configured', () => {
+    const schema = {
+      type: 'object',
+      properties: { foo: { type: 'string' } },
+      required: ['foo'],
+      additionalProperties: false,
+    };
+    const request = {
+      messages: [{ role: 'user', content: [{ text: 'hello' }] }],
+      config: { strict: true },
+      output: { format: 'json', schema },
+    } as unknown as GenerateRequest;
+
+    const actualOutput = toOpenAIRequestBody('gpt-5', request) as any;
+
+    expect(actualOutput.response_format).toStrictEqual({
+      type: 'json_schema',
+      json_schema: {
+        name: 'output',
+        schema,
+        strict: true,
+      },
+    });
+    expect(actualOutput.strict).toBeUndefined();
+  });
+
+  it('preserves strict false inside json_schema', () => {
+    const schema = {
+      type: 'object',
+      properties: { foo: { type: 'string' } },
+      required: ['foo'],
+      additionalProperties: false,
+    };
+    const request = {
+      messages: [{ role: 'user', content: [{ text: 'hello' }] }],
+      config: { strict: false },
+      output: { format: 'json', schema },
+    } as unknown as GenerateRequest;
+
+    const actualOutput = toOpenAIRequestBody('gpt-5', request) as any;
+
+    expect(actualOutput.response_format.json_schema.strict).toBe(false);
+    expect(actualOutput.strict).toBeUndefined();
+  });
+
+  it('keeps falsy config values and drops unset ones', () => {
+    const request = {
+      messages: [{ role: 'user', content: [{ text: 'hello' }] }],
+      config: {
+        temperature: 0,
+        presencePenalty: 0,
+        frequencyPenalty: 0,
+        logProbs: false,
+        parallel_tool_calls: false,
+        topP: undefined,
+        reasoning_effort: '',
+        top_logprobs: NaN,
+      },
+      tools: [],
+    } as unknown as GenerateRequest;
+
+    const actualOutput = toOpenAIRequestBody('gpt-4o', request) as any;
+
+    expect(actualOutput.temperature).toBe(0);
+    expect(actualOutput.presence_penalty).toBe(0);
+    expect(actualOutput.frequency_penalty).toBe(0);
+    expect(actualOutput.logprobs).toBe(false);
+    expect(actualOutput.parallel_tool_calls).toBe(false);
+    expect(actualOutput).not.toHaveProperty('top_p');
+    expect(actualOutput).not.toHaveProperty('reasoning_effort');
+    expect(actualOutput).not.toHaveProperty('top_logprobs');
+    expect(actualOutput).not.toHaveProperty('stop');
+    expect(actualOutput).not.toHaveProperty('tools');
+  });
+
+  it('rejects strict output without a JSON schema', () => {
+    const request = {
+      messages: [{ role: 'user', content: [{ text: 'hello' }] }],
+      config: { strict: true },
+      output: { format: 'json' },
+    } as unknown as GenerateRequest;
+
+    expect(() => toOpenAIRequestBody('gpt-5', request)).toThrow(
+      'OpenAI strict output requires output.format="json" and an output schema.'
+    );
+  });
+
+  it('sets image_url.detail from visualDetailLevel without leaking visualDetailLevel to the request body', () => {
+    const request = {
+      messages: [
+        {
+          role: 'user',
+          content: [
+            {
+              media: {
+                contentType: 'image/jpeg',
+                url: 'data:image/jpeg;base64,/9j/4AAQ',
+              },
+            },
+          ],
+        },
+      ],
+      config: { visualDetailLevel: 'high' },
+    } as unknown as GenerateRequest;
+
+    const actualOutput = toOpenAIRequestBody('gpt-4o', request) as any;
+
+    expect(actualOutput.messages).toStrictEqual([
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'image_url',
+            image_url: {
+              url: 'data:image/jpeg;base64,/9j/4AAQ',
+              detail: 'high',
+            },
+          },
+        ],
+      },
+    ]);
+    expect(actualOutput.visualDetailLevel).toBeUndefined();
+  });
 });
 
 describe('openAIModelRunner', () => {
@@ -1524,6 +1922,54 @@ describe('openAIModelRunner', () => {
       },
       { signal: undefined }
     );
+  });
+
+  it('marks reasoning parts only when reasoningSource is set', async () => {
+    const reply = {
+      choices: [
+        {
+          index: 0,
+          message: {
+            role: 'assistant',
+            content: [
+              {
+                type: 'thinking',
+                thinking: [{ type: 'text', text: 'hm' }],
+                signature: 'sig',
+              },
+              { type: 'text', text: 'ok' },
+            ],
+          },
+          finish_reason: 'stop',
+        },
+      ],
+    };
+    const openaiClient = {
+      chat: { completions: { create: jest.fn(async () => reply) } },
+    } as unknown as OpenAI;
+
+    const unmarked = await openAIModelRunner(
+      'm',
+      openaiClient
+    )({
+      messages: [],
+    });
+    expect(unmarked.message?.content[0]).toEqual({
+      reasoning: 'hm',
+      metadata: { thoughtSignature: 'sig' },
+    });
+
+    const marked = await openAIModelRunner(
+      'm',
+      openaiClient,
+      undefined,
+      undefined,
+      { reasoningSource: 'mistral' }
+    )({ messages: [] });
+    expect(marked.message?.content[0]).toEqual({
+      reasoning: 'hm',
+      metadata: { thoughtSignature: 'sig', reasoningSource: 'mistral' },
+    });
   });
 
   it('should correctly run streaming requests', async () => {
@@ -1697,6 +2143,200 @@ describe('openAIModelRunner', () => {
     // The last chunk should have the fully accumulated, parsed input.
     const lastPart = toolRequestChunks.at(-1)!.content[0];
     expect(lastPart.toolRequest.input).toStrictEqual({ city: 'Tokyo' });
+  });
+
+  it('should stream json deltas as text so accumulated text stays valid json', async () => {
+    // Real OpenAI tokenization of `{"query":"boots","filters":{},"limit":10}`:
+    // `{}` arrives as its own delta and must not be dropped from the text.
+    const deltas = [
+      '{"',
+      'query',
+      '":"',
+      'boots',
+      '","',
+      'filters',
+      '":',
+      '{}',
+      ',"',
+      'limit',
+      '":',
+      '10',
+      '}',
+    ];
+    const fullText = deltas.join('');
+    const openaiClient = {
+      beta: {
+        chat: {
+          completions: {
+            stream: jest.fn(
+              () =>
+                new (class {
+                  i = 0;
+                  [Symbol.asyncIterator]() {
+                    return {
+                      next: async () =>
+                        this.i < deltas.length
+                          ? {
+                              value: {
+                                choices: [
+                                  {
+                                    index: 0,
+                                    delta: { content: deltas[this.i++] },
+                                    finish_reason: null,
+                                  },
+                                ],
+                              },
+                              done: false,
+                            }
+                          : { done: true },
+                    };
+                  }
+                  async finalChatCompletion() {
+                    return {
+                      choices: [
+                        {
+                          message: { role: 'assistant', content: fullText },
+                          finish_reason: 'stop',
+                        },
+                      ],
+                    };
+                  }
+                })()
+            ),
+          },
+        },
+      },
+    };
+    const chunks: GenerateResponseChunkData[] = [];
+    const runner = openAIModelRunner(
+      'gpt-4o',
+      openaiClient as unknown as OpenAI
+    );
+    const response = await runner(
+      { messages: [], output: { format: 'json' } },
+      {
+        streamingRequested: true,
+        sendChunk: (chunk) => chunks.push(chunk),
+      }
+    );
+
+    expect(
+      chunks.every((c) => c.content.every((p) => p.data === undefined))
+    ).toBe(true);
+    expect(
+      chunks.flatMap((c) => c.content.map((p) => p.text ?? '')).join('')
+    ).toBe(fullText);
+    expect(response.message?.content).toStrictEqual([
+      { data: { query: 'boots', filters: {}, limit: 10 } },
+    ]);
+  });
+
+  it('should stream preamble text then tool calls in json mode and keep both in the final message', async () => {
+    const deltas: any[] = [
+      { index: 0, delta: { content: 'Let me look' }, finish_reason: null },
+      { index: 0, delta: { content: ' that up.' }, finish_reason: null },
+      {
+        index: 0,
+        delta: {
+          tool_calls: [
+            {
+              index: 0,
+              id: 'call_abc',
+              function: { name: 'getWeather', arguments: '{"city":"Tokyo"}' },
+            },
+          ],
+        },
+        finish_reason: null,
+      },
+    ];
+    const openaiClient = {
+      beta: {
+        chat: {
+          completions: {
+            stream: jest.fn(
+              () =>
+                new (class {
+                  i = 0;
+                  [Symbol.asyncIterator]() {
+                    return {
+                      next: async () => {
+                        if (this.i < deltas.length) {
+                          return {
+                            value: { choices: [deltas[this.i++]] },
+                            done: false,
+                          };
+                        }
+                        return { done: true };
+                      },
+                    };
+                  }
+                  async finalChatCompletion() {
+                    return {
+                      choices: [
+                        {
+                          message: {
+                            role: 'assistant',
+                            content: 'Let me look that up.',
+                            tool_calls: [
+                              {
+                                id: 'call_abc',
+                                type: 'function',
+                                function: {
+                                  name: 'getWeather',
+                                  arguments: '{"city":"Tokyo"}',
+                                },
+                              },
+                            ],
+                          },
+                          finish_reason: 'tool_calls',
+                        },
+                      ],
+                    };
+                  }
+                })()
+            ),
+          },
+        },
+      },
+    };
+    const chunks: any[] = [];
+    const runner = openAIModelRunner(
+      'gpt-4o',
+      openaiClient as unknown as OpenAI
+    );
+    const response = await runner(
+      { messages: [], output: { format: 'json' } },
+      {
+        streamingRequested: true,
+        sendChunk: (chunk) => chunks.push(chunk),
+      }
+    );
+
+    // Preamble arrives as plain text chunks (not parsed as JSON), followed by
+    // the tool request chunk.
+    expect(chunks.map((c) => c.content[0])).toStrictEqual([
+      { text: 'Let me look' },
+      { text: ' that up.' },
+      {
+        toolRequest: {
+          name: 'getWeather',
+          ref: 'call_abc',
+          input: { city: 'Tokyo' },
+          partial: true,
+        },
+      },
+    ]);
+    // The final message keeps the text next to the tool request.
+    expect(response.message?.content).toStrictEqual([
+      { text: 'Let me look that up.' },
+      {
+        toolRequest: {
+          name: 'getWeather',
+          ref: 'call_abc',
+          input: { city: 'Tokyo' },
+        },
+      },
+    ]);
   });
 
   it('should skip tool-call deltas received before the tool name', async () => {
@@ -2008,6 +2648,16 @@ describe('openAIModelRunner', () => {
         expectedStatus: 'INVALID_ARGUMENT',
       },
       {
+        name: '422',
+        error: new APIError(
+          422,
+          { detail: [{ type: 'extra_forbidden', loc: ['body', 'foo'] }] },
+          '',
+          {}
+        ),
+        expectedStatus: 'INVALID_ARGUMENT',
+      },
+      {
         name: '500',
         error: new APIError(
           500,
@@ -2071,5 +2721,267 @@ describe('openAIModelRunner', () => {
         'Some other error'
       );
     });
+  });
+});
+
+describe('finish reasons', () => {
+  it('maps model_length to length', () => {
+    const choice = {
+      index: 0,
+      message: { role: 'assistant', content: 'cut off' },
+      finish_reason: 'model_length',
+    } as unknown as ChatCompletion.Choice;
+    expect(fromOpenAIChoice(choice).finishReason).toBe('length');
+  });
+
+  it('maps model_length to length when streaming', () => {
+    const choice = {
+      index: 0,
+      delta: { content: 'cut off' },
+      finish_reason: 'model_length',
+    } as unknown as ChatCompletionChunk.Choice;
+    expect(fromOpenAIChunkChoice(choice).finishReason).toBe('length');
+  });
+
+  it('maps error to other', () => {
+    const choice = {
+      index: 0,
+      message: { role: 'assistant', content: '' },
+      finish_reason: 'error',
+    } as unknown as ChatCompletion.Choice;
+    expect(fromOpenAIChoice(choice).finishReason).toBe('other');
+  });
+});
+
+describe('content chunk arrays', () => {
+  // Mistral sends `content` as an array of `ContentChunk`s.
+  const chunks = [
+    {
+      type: 'thinking',
+      thinking: [
+        { type: 'text', text: 'Two plus ' },
+        { type: 'text', text: 'two.' },
+      ],
+    },
+    { type: 'image_url', image_url: 'https://example.com/cat.png' },
+    { type: 'text', text: '{"answer":' },
+    { type: 'reference', reference_ids: [1] },
+    { type: 'text', text: '4}' },
+  ];
+
+  it('fromOpenAIChoice keeps text and thinking chunks and drops others', () => {
+    const choice = {
+      index: 0,
+      message: { role: 'assistant', content: chunks },
+      finish_reason: 'stop',
+    } as unknown as ChatCompletion.Choice;
+
+    expect(fromOpenAIChoice(choice).message?.content).toEqual([
+      { reasoning: 'Two plus two.' },
+      { text: '{"answer":4}' },
+    ]);
+  });
+
+  it('fromOpenAIChoice parses joined text chunks in JSON mode', () => {
+    const choice = {
+      index: 0,
+      message: { role: 'assistant', content: chunks },
+      finish_reason: 'stop',
+    } as unknown as ChatCompletion.Choice;
+
+    expect(fromOpenAIChoice(choice, true).message?.content).toEqual([
+      { reasoning: 'Two plus two.' },
+      { data: { answer: 4 } },
+    ]);
+  });
+
+  it('fromOpenAIChunkChoice keeps text and thinking chunks and drops others', () => {
+    const choice = {
+      index: 0,
+      delta: { content: chunks },
+      finish_reason: null,
+    } as unknown as ChatCompletionChunk.Choice;
+
+    expect(fromOpenAIChunkChoice(choice, true).message?.content).toEqual([
+      { reasoning: 'Two plus two.' },
+      { text: '{"answer":4}' },
+    ]);
+  });
+});
+
+describe('openAIModelRunner runner options', () => {
+  let server: FakeOpenAIServer;
+  let client: OpenAI;
+
+  beforeEach(async () => {
+    server = new FakeOpenAIServer();
+    await server.start();
+    client = new OpenAI({ apiKey: 'key', baseURL: server.baseUrl });
+  });
+
+  afterEach(() => {
+    server.stop();
+  });
+
+  const request: GenerateRequest = {
+    messages: [{ role: 'user', content: [{ text: 'hi' }] }],
+  };
+  const stream = (runner: ReturnType<typeof openAIModelRunner>) =>
+    runner(request, { streamingRequested: true, sendChunk: () => {} });
+
+  function queueTextStream() {
+    server.setNextResponse({
+      stream: true,
+      chunks: [
+        {
+          id: '1',
+          choices: [
+            {
+              index: 0,
+              delta: { role: 'assistant', content: 'ok' },
+              finish_reason: 'stop',
+            },
+          ],
+        },
+      ],
+    });
+  }
+
+  function queueChunkArrayStream() {
+    server.setNextResponse({
+      stream: true,
+      chunks: [
+        {
+          id: '1',
+          choices: [
+            {
+              index: 0,
+              delta: {
+                role: 'assistant',
+                content: [
+                  {
+                    type: 'thinking',
+                    thinking: [{ type: 'text', text: 'hm' }],
+                  },
+                ],
+              },
+              finish_reason: null,
+            },
+          ],
+        },
+        {
+          id: '1',
+          choices: [
+            { index: 0, delta: { content: 'ok' }, finish_reason: 'stop' },
+          ],
+        },
+      ],
+    });
+  }
+
+  it('sends stream_options with include_usage by default', async () => {
+    queueTextStream();
+    await stream(openAIModelRunner('gpt-4o', client));
+    expect(server.requests[0].body.stream_options).toEqual({
+      include_usage: true,
+    });
+  });
+
+  it('sends a custom streamOptions value', async () => {
+    queueTextStream();
+    await stream(
+      openAIModelRunner('gpt-4o', client, undefined, undefined, {
+        streamOptions: { include_usage: false },
+      })
+    );
+    expect(server.requests[0].body.stream_options).toEqual({
+      include_usage: false,
+    });
+  });
+
+  it('omits stream_options when streamOptions is false', async () => {
+    queueTextStream();
+    await stream(
+      openAIModelRunner('gpt-4o', client, undefined, undefined, {
+        streamOptions: false,
+      })
+    );
+    expect(server.requests[0].body).not.toHaveProperty('stream_options');
+  });
+
+  it('leaves the final completion to the SDK by default', async () => {
+    queueChunkArrayStream();
+    const result = await stream(openAIModelRunner('gpt-4o', client));
+    // Without `contentChunks` the final message is whatever the SDK built,
+    // so the thinking chunk is not restored as reasoning.
+    expect(result.message?.content).not.toContainEqual({ reasoning: 'hm' });
+  });
+
+  it('restores streamed content chunks when contentChunks is set', async () => {
+    queueChunkArrayStream();
+    const result = await stream(
+      openAIModelRunner('gpt-4o', client, undefined, undefined, {
+        contentChunks: true,
+      })
+    );
+    expect(result.message?.content).toEqual([
+      { reasoning: 'hm' },
+      { text: 'ok' },
+    ]);
+  });
+});
+
+describe('defineCompatOpenAIEmbedder', () => {
+  function fakeEmbeddingsClient() {
+    const create = jest.fn(async (_body: unknown) => ({
+      data: [{ embedding: [0.1, 0.2] }],
+    }));
+    return {
+      create,
+      client: { embeddings: { create } } as unknown as OpenAI,
+    };
+  }
+  const input = [{ content: [{ text: 'hello' }] }];
+
+  it('passes options through without a requestBuilder', async () => {
+    const { create, client } = fakeEmbeddingsClient();
+    const embedder = defineCompatOpenAIEmbedder({ name: 'test/e', client });
+
+    await embedder({
+      input,
+      options: { encodingFormat: 'float', dimensions: 8 },
+    });
+
+    expect(create).toHaveBeenCalledWith({
+      model: 'test/e',
+      input: ['hello'],
+      encoding_format: 'float',
+      dimensions: 8,
+    });
+  });
+
+  it('lets the requestBuilder replace the passthrough', async () => {
+    const { create, client } = fakeEmbeddingsClient();
+    const embedder = defineCompatOpenAIEmbedder({
+      name: 'test/e',
+      client,
+      requestBuilder: (req, params) => {
+        (params as unknown as Record<string, unknown>).output_dimension =
+          req.options.dimensions;
+      },
+    });
+
+    const result = await embedder({
+      input,
+      options: { encodingFormat: 'float', dimensions: 8 },
+    });
+
+    expect(create).toHaveBeenCalledWith({
+      model: 'test/e',
+      input: ['hello'],
+      encoding_format: 'float',
+      output_dimension: 8,
+    });
+    expect(result.embeddings).toEqual([{ embedding: [0.1, 0.2] }]);
   });
 });

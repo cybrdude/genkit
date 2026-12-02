@@ -19,13 +19,15 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
-	"maps"
+	"errors"
 	"math"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/firebase/genkit/go/ai"
 	"github.com/firebase/genkit/go/core/api"
+	"github.com/firebase/genkit/go/core/logger"
 	"github.com/firebase/genkit/go/core/status"
 	"github.com/firebase/genkit/go/genkit"
 	"github.com/firebase/genkit/go/internal/base"
@@ -202,11 +204,59 @@ type OpenAICompatible struct {
 	// the OpenAI-style listing.
 	ListModels func(ctx context.Context, client *openai.Client) ([]string, error)
 
+	// SeparateReasoningTokens records that the provider counts
+	// completion_tokens_details.reasoning_tokens apart from completion_tokens,
+	// as xAI does, rather than inside them, as OpenAI does. Left false, each
+	// response is read by its total_tokens: a total that adds the reasoning on
+	// top of the completion marks it as counted apart.
+	SeparateReasoningTokens bool
+
+	// ClassifyError optionally names the status of an error response the
+	// provider sends with a misleading HTTP code, such as an unknown model
+	// answered with 400 rather than 404. It returns "" to keep the status the
+	// HTTP code gives.
+	ClassifyError func(err *openai.Error) status.Name
+
+	// MediaTypes optionally limits the media a user message may carry to the
+	// types the provider's chat completions read, each an exact media type
+	// such as "application/pdf" or a wildcard such as "image/*". A part of
+	// any other type fails the request with INVALID_ARGUMENT before it is
+	// sent, which matters for providers that strip content parts they do not
+	// read rather than reject them. Empty sends every type and leaves the
+	// provider to reject what its models do not read. Media of no known type
+	// is sent as an image and is not checked.
+	MediaTypes []string
+
+	// OmitStreamOptions records that the provider rejects the stream_options
+	// request field, as Mistral does, whose request schema is closed to
+	// fields it does not declare. Left false, every streaming request asks
+	// for usage on its final chunk through stream_options.include_usage,
+	// since a provider that follows OpenAI reports none otherwise. A provider
+	// that sets this must report usage on its streams unasked, or streamed
+	// responses report zero tokens.
+	OmitStreamOptions bool
+
+	// SendReasoningAsThinkingChunks records that the provider reads a model
+	// turn's reasoning as a thinking chunk in the message's content array, as
+	// Mistral does, rather than from a reasoning_content field beside it. It
+	// governs the request only: the reasoning of a model turn in the history
+	// is sent back as a leading thinking chunk, rather than as a
+	// reasoning_content field a provider with a closed schema rejects.
+	// Responses are read either way, since a content array is always unpacked
+	// into its text and its reasoning. Reasoning parts in the provider's
+	// replies are tagged with metadata["reasoningSource"] set to Provider, and
+	// only reasoning so tagged is sent back, so another model's reasoning in a
+	// mixed history is left out.
+	SendReasoningAsThinkingChunks bool
+
 	// descs caches the action descriptors of listed models by name; they are
 	// deterministic per name, and rebuilding a full model action per listed
 	// model on every reflection poll is wasteful. A plugin instance lists
 	// through one config type, so the cache never mixes schemas.
 	descs sync.Map
+
+	// listFailing records that the last model listing failed.
+	listFailing atomic.Bool
 }
 
 // Init implements genkit.Plugin.
@@ -219,8 +269,10 @@ func (o *OpenAICompatible) Init(ctx context.Context) []api.Action {
 
 	// The scrub goes first so everything below wins over it, and it is folded
 	// into Opts rather than passed to NewClient alone so the per-request
-	// clients clientForKey builds carry it too.
-	opts := clearInheritedOpenAIIdentity()
+	// clients clientForKey builds carry it too. The SSE filter is the
+	// outermost middleware, so it runs nearest the SDK's stream decoder and
+	// middleware passed in Opts still sees the raw stream.
+	opts := append(clearInheritedOpenAIIdentity(), option.WithMiddleware(dropDatalessSSEEvents))
 	if o.BaseURL != "" {
 		opts = append(opts, option.WithBaseURL(o.BaseURL))
 	}
@@ -260,6 +312,27 @@ func clearInheritedOpenAIIdentity() []option.RequestOption {
 		option.WithOrganization(""), option.WithHeaderDel("OpenAI-Organization"),
 		option.WithProject(""), option.WithHeaderDel("OpenAI-Project"),
 	}
+}
+
+// reasoningSource is the provider's tag for its own reasoning when it reads
+// reasoning as thinking chunks, and empty otherwise.
+func (o *OpenAICompatible) reasoningSource() string {
+	if !o.SendReasoningAsThinkingChunks {
+		return ""
+	}
+	return o.Provider
+}
+
+// newGenerator returns a generator for model id served by client, carrying
+// every plugin-level setting that shapes the request or reads the response.
+// Each model constructor starts from it, so none can leave a setting out or
+// apply one after the messages are built.
+func (o *OpenAICompatible) newGenerator(client *openai.Client, id string) *ModelGenerator {
+	return NewModelGenerator(client, id).
+		withSeparateReasoning(o.SeparateReasoningTokens).
+		withMediaTypes(o.MediaTypes).
+		withOmitStreamOptions(o.OmitStreamOptions).
+		withReasoningAsThinkingChunks(o.reasoningSource())
 }
 
 // Name implements genkit.Plugin.
@@ -305,7 +378,7 @@ func (o *OpenAICompatible) clientForKey(key string) *openai.Client {
 // framework to register, or register it with [genkit.RegisterAction].
 func (o *OpenAICompatible) NewModel(id string, opts ai.ModelOptions) *ai.ModelAction {
 	o.checkInitted()
-	return newSDKModel(o.client, o.Provider, id, opts)
+	return newSDKModel(o, id, opts)
 }
 
 // DefineModel creates an unregistered model that takes its config untyped:
@@ -324,7 +397,7 @@ func (o *OpenAICompatible) DefineModel(provider, id string, opts ai.ModelOptions
 		input *ai.ModelRequest,
 		cb ai.ModelStreamCallback,
 	) (*ai.ModelResponse, error) {
-		return NewModelGenerator(o.client, id).
+		return o.newGenerator(o.client, id).
 			WithMessages(input.Messages).
 			WithConfig(input.Config).
 			WithTools(input.Tools).
@@ -333,18 +406,19 @@ func (o *OpenAICompatible) DefineModel(provider, id string, opts ai.ModelOptions
 	})
 }
 
-// newSDKModel creates an unregistered model whose config is the OpenAI SDK's
-// request params type. A nil ConfigSchema defaults to the reflected SDK
-// schema and an empty label is derived from the provider and the name.
-func newSDKModel(client *openai.Client, provider, id string, opts ai.ModelOptions) *ai.ModelAction {
+// newSDKModel creates an unregistered model of o's provider whose config is
+// the OpenAI SDK's request params type. A nil ConfigSchema defaults to the
+// reflected SDK schema and an empty label is derived from the provider and
+// the name.
+func newSDKModel(o *OpenAICompatible, id string, opts ai.ModelOptions) *ai.ModelAction {
 	if opts.ConfigSchema == nil {
 		opts.ConfigSchema = sdkConfigSchema()
 	}
 	if opts.Label == "" {
-		opts.Label = internal.ProviderLabel(provider, id)
+		opts.Label = internal.ProviderLabel(o.Provider, id)
 	}
 
-	return ai.NewModelAction(api.NewName(provider, id), &opts, func(
+	return ai.NewModelAction(api.NewName(o.Provider, id), &opts, func(
 		ctx context.Context,
 		input *ai.ModelRequest,
 		config openai.ChatCompletionNewParams,
@@ -353,7 +427,7 @@ func newSDKModel(client *openai.Client, provider, id string, opts ai.ModelOption
 		if err := rejectManagedConfig(&config); err != nil {
 			return nil, err
 		}
-		return NewModelGenerator(client, id).
+		return o.newGenerator(o.client, id).
 			WithParams(config).
 			WithMessages(input.Messages).
 			WithTools(input.Tools).
@@ -429,17 +503,19 @@ func NewChatModel[Config ChatConfig](o *OpenAICompatible, id string, opts ai.Mod
 			return nil, err
 		}
 
-		var outputFormats []string
+		var supports ai.ModelSupports
 		if opts.Supports != nil {
-			outputFormats = opts.Supports.Output
+			supports = *opts.Supports
 		}
-		return NewModelGenerator(o.clientForKey(config.RequestAPIKey()), id).
+		g := o.newGenerator(o.clientForKey(config.RequestAPIKey()), id).
 			WithParams(params).
 			WithMessages(input.Messages).
 			WithTools(input.Tools).
 			WithToolChoice(input.ToolChoice).
-			WithOutputFormats(outputFormats).
-			Generate(ctx, input, cb)
+			WithOutputFormats(supports.Output)
+		g.constrained = supports.Constrained
+		g.classify = o.ClassifyError
+		return g.Generate(ctx, input, cb)
 	})
 }
 
@@ -465,7 +541,9 @@ func forwardRequestExtra(params *openai.ChatCompletionNewParams, extra map[strin
 
 // forwardEmbeddingExtra is [forwardRequestExtra] for the embeddings request,
 // whose only Genkit-built field is the input. The model stays settable: it is
-// this request's version pin.
+// this request's version pin. The extra fields are merged over any the
+// config's own merge set (see [AddEmbeddingExtraFields]), so a declared
+// field a provider names differently survives the passthrough.
 func forwardEmbeddingExtra(params *openai.EmbeddingNewParams, extra map[string]any) error {
 	if len(extra) == 0 {
 		return nil
@@ -473,7 +551,7 @@ func forwardEmbeddingExtra(params *openai.EmbeddingNewParams, extra map[string]a
 	if _, ok := extra["input"]; ok {
 		return status.Errorf(status.ErrInvalidArgument, "compat_oai: extra field %q is built by Genkit from the request and cannot be set from config", "input")
 	}
-	params.SetExtraFields(maps.Clone(extra))
+	AddEmbeddingExtraFields(params, extra)
 	return nil
 }
 
@@ -497,9 +575,34 @@ func (o *OpenAICompatible) DefineEmbedder(provider, id string, embedOpts *ai.Emb
 
 // newEmbedder builds the embedder both entry points return.
 func (o *OpenAICompatible) newEmbedder(provider, id string, embedOpts *ai.EmbedderOptions) *ai.EmbedderAction {
+	return newConfigEmbedder[EmbeddingConfig](o, provider, id, embedOpts)
+}
+
+// NewEmbedderWithConfig is [NewChatModel] for embedders: it creates an
+// unregistered embedder whose config is the provider's own Config type, for
+// providers whose embeddings request differs from OpenAI's; providers that
+// take OpenAI's use [OpenAICompatible.NewEmbedder]. The framework validates
+// the request's config against the schema inferred from Config and
+// deserializes it before the embedder function runs, and the config merges
+// itself into the outgoing request through [EmbedderConfig], with its extra
+// fields forwarded after that merge so a collision resolves in their favor. A
+// config carrying a request API key is served by a request-scoped client. An
+// empty label is derived from the plugin's provider and the name.
+//
+// Return the embedder from the plugin's Init for the framework to register,
+// or register it with [genkit.RegisterAction].
+func NewEmbedderWithConfig[Config EmbedderConfig](o *OpenAICompatible, id string, opts ai.EmbedderOptions) *ai.EmbedderAction {
+	if opts.Label == "" {
+		opts.Label = internal.ProviderLabel(o.Provider, id)
+	}
+	return newConfigEmbedder[Config](o, o.Provider, id, &opts)
+}
+
+// newConfigEmbedder builds an embedder of provider whose config is Config.
+func newConfigEmbedder[Config EmbedderConfig](o *OpenAICompatible, provider, id string, embedOpts *ai.EmbedderOptions) *ai.EmbedderAction {
 	o.checkInitted()
 
-	return ai.NewEmbedderAction(api.NewName(provider, id), embedOpts, func(ctx context.Context, req *ai.EmbedRequest, config EmbeddingConfig) (*ai.EmbedResponse, error) {
+	return ai.NewEmbedderAction(api.NewName(provider, id), embedOpts, func(ctx context.Context, req *ai.EmbedRequest, config Config) (*ai.EmbedResponse, error) {
 		var data openai.EmbeddingNewParamsInputUnion
 		for _, doc := range req.Input {
 			for _, p := range doc.Content {
@@ -512,14 +615,14 @@ func (o *OpenAICompatible) newEmbedder(provider, id string, embedOpts *ai.Embedd
 			Model:          id,
 			EncodingFormat: openai.EmbeddingNewParamsEncodingFormatFloat,
 		}
-		config.applyToEmbedding(&params)
-		if err := forwardEmbeddingExtra(&params, config.Extra); err != nil {
+		config.ApplyToEmbedding(&params)
+		if err := forwardEmbeddingExtra(&params, config.RequestExtra()); err != nil {
 			return nil, err
 		}
 
-		embeddingResp, err := o.clientForKey(config.APIKey).Embeddings.New(ctx, params)
+		embeddingResp, err := o.clientForKey(config.RequestAPIKey()).Embeddings.New(ctx, params)
 		if err != nil {
-			return nil, WrapAPIError(err)
+			return nil, classifyAPIError(err, o.ClassifyError)
 		}
 
 		resp := &ai.EmbedResponse{}
@@ -615,7 +718,7 @@ func (o *OpenAICompatible) IsDefinedModel(g *genkit.Genkit, name string) bool {
 // type and curated capabilities of their own use [ListChatActions].
 func (o *OpenAICompatible) ListActions(ctx context.Context) []api.ActionDesc {
 	return listActions(ctx, o, func(id string) api.ActionDesc {
-		return newSDKModel(o.client, o.Provider, id, sdkModelOptions(o.Provider, id)).Desc()
+		return newSDKModel(o, id, sdkModelOptions(o.Provider, id)).Desc()
 	})
 }
 
@@ -625,7 +728,7 @@ func (o *OpenAICompatible) ListActions(ctx context.Context) []api.ActionDesc {
 func (o *OpenAICompatible) ResolveAction(atype api.ActionType, id string) api.Action {
 	switch atype {
 	case api.ActionTypeModel:
-		return newSDKModel(o.client, o.Provider, id, sdkModelOptions(o.Provider, id))
+		return newSDKModel(o, id, sdkModelOptions(o.Provider, id))
 	}
 	return nil
 }
@@ -694,7 +797,7 @@ func ModelOptionsFor(provider, id string, curated map[string]ai.ModelOptions, dy
 // catalog of its own, describing every model with the generic defaults.
 func ListModelActions(ctx context.Context, o *OpenAICompatible, modelOptions func(id string) ai.ModelOptions) []api.ActionDesc {
 	return listActions(ctx, o, func(id string) api.ActionDesc {
-		return newSDKModel(o.client, o.Provider, id, modelOptions(id)).Desc()
+		return newSDKModel(o, id, modelOptions(id)).Desc()
 	})
 }
 
@@ -703,7 +806,7 @@ func ListModelActions(ctx context.Context, o *OpenAICompatible, modelOptions fun
 func ResolveModelAction(o *OpenAICompatible, atype api.ActionType, id string, modelOptions func(id string) ai.ModelOptions) api.Action {
 	switch atype {
 	case api.ActionTypeModel:
-		return newSDKModel(o.client, o.Provider, id, modelOptions(id))
+		return newSDKModel(o, id, modelOptions(id))
 	}
 	return nil
 }
@@ -730,8 +833,6 @@ func ResolveChatAction[Config ChatConfig](o *OpenAICompatible, atype api.ActionT
 }
 
 // listActions lists the models the provider's API reports, described by desc.
-// Descriptors are cached per ID: they are deterministic, and reflection
-// polls the list often.
 func listActions(ctx context.Context, o *OpenAICompatible, desc func(id string) api.ActionDesc) []api.ActionDesc {
 	listModels := o.ListModels
 	if listModels == nil {
@@ -739,9 +840,21 @@ func listActions(ctx context.Context, o *OpenAICompatible, desc func(id string) 
 	}
 	models, err := listModels(ctx, o.client)
 	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			logger.Debug(ctx, "model listing cancelled", "provider", o.Provider, "error", err)
+			return nil
+		}
+		if o.listFailing.CompareAndSwap(false, true) {
+			logger.Warn(ctx, "unable to list models", "provider", o.Provider, "error", err)
+		} else {
+			logger.Debug(ctx, "unable to list models", "provider", o.Provider, "error", err)
+		}
 		return nil
 	}
+	o.listFailing.Store(false)
 	actions := make([]api.ActionDesc, 0, len(models))
+	// Descriptors are cached per ID: they are deterministic, and reflection
+	// polls the list often.
 	for _, id := range models {
 		if cached, ok := o.descs.Load(id); ok {
 			actions = append(actions, cached.(api.ActionDesc))

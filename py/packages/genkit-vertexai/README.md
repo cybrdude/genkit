@@ -29,10 +29,10 @@ extra raises an error naming the command to run.
 
 ```python
 from genkit import Genkit
-from genkit_vertexai.model_garden import ModelGarden
+from genkit_vertexai import ModelGarden
 
 ai = Genkit(
-    plugins=[ModelGarden(project_id='my-project', location='us-central1')],
+    plugins=[ModelGarden(project='my-project', location='us-central1')],
 )
 
 res = await ai.generate(
@@ -43,3 +43,8 @@ print(res.text)
 ```
 
 Requires Google Cloud Application Default Credentials (ADC) or explicit credentials.
+
+Every call runs on those Google Cloud credentials. A per-request key in
+`context={'secrets': {'api_key': ...}}` fails with `INVALID_ARGUMENT` before
+any request is sent, so a tenant's key never runs on the app's account. Other
+entries in `context.secrets` are ignored.

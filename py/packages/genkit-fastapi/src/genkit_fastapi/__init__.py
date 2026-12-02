@@ -25,7 +25,7 @@ from genkit import Genkit
 from genkit_fastapi import serve_flow
 from genkit_google_genai import GoogleAI
 
-ai = Genkit(plugins=[GoogleAI()], model=GoogleAI.gemini_model('gemini-flash-latest'))
+ai = Genkit(plugins=[GoogleAI()], model=GoogleAI.gemini('gemini-flash-latest'))
 app = FastAPI()
 
 
@@ -51,7 +51,7 @@ uvicorn main:app                           # production
 ```
 """
 
-from .handler import genkit_fastapi_handler, handle_genkit_request, serve_flow
+from ._handler import genkit_fastapi_handler, handle_genkit_request, serve_flow
 
 __all__ = [
     'genkit_fastapi_handler',

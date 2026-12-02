@@ -20,31 +20,28 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from typing import cast
 from urllib.parse import quote
 
 import httpx
 from genkit_google_genai._interactions._options import ClientOptions
+from genkit_google_genai._provider_errors import TRANSPORT_ERRORS, transport_error
 from google.genai.interactions import Interaction
 
 from genkit import GenkitError
-from genkit._core._error import ErrorResponseMetadata
-from genkit.plugin_api import (
-    GENKIT_CLIENT_HEADER,
-    from_http_code,
-    get_cached_client,
-    mark_provider_error,
-    parse_retry_after_ms,
-)
+from genkit.plugin_api import GENKIT_USER_AGENT, loop_local_client, provider_error
 
 DEFAULT_API_VERSION = 'v1beta'
 DEFAULT_BASE_URL = 'https://generativelanguage.googleapis.com'
 API_REVISION = '2026-05-20'
-# Creates can run far longer than the shared client's 60s default. No read
-# timeout, but keep a connect budget so a hung handshake doesn't sit forever.
-CACHE_KEY = 'googleai-interactions'
+# Creates can run for many minutes. No read timeout, but keep a connect
+# budget so a hung handshake doesn't sit forever.
 NO_TIMEOUT = httpx.Timeout(None, connect=10.0)
 RESERVED_HEADERS = ('x-goog-api-key', 'x-goog-api-client')
+
+
+@loop_local_client
+def _http_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=NO_TIMEOUT)
 
 
 def google_ai_url(
@@ -69,7 +66,7 @@ def headers(*, api_key: str, client_options: ClientOptions | None) -> dict[str, 
     for name in RESERVED_HEADERS:
         custom.pop(name, None)
     custom['Content-Type'] = 'application/json'
-    custom['x-goog-api-client'] = GENKIT_CLIENT_HEADER
+    custom['x-goog-api-client'] = GENKIT_USER_AGENT
     custom['Api-Revision'] = API_REVISION
     custom['x-goog-api-key'] = api_key
     return dict(custom)
@@ -152,36 +149,24 @@ async def request(
     allow_empty: bool = False,
 ) -> Interaction | None:
     """Issue one Interactions HTTP call and parse the Interaction body."""
-    # Auth/key headers are per-request; the loop-local client is just the transport.
-    client = get_cached_client(cache_key=CACHE_KEY, timeout=NO_TIMEOUT)
+    # Auth/key headers are per-request; the client is just the transport.
+    # The timeout always goes on the request so a caller's own client gets the
+    # same budget as the default one instead of httpx's 5 second default.
+    http_client_factory = client_options.http_client_factory if client_options else None
+    client = http_client_factory() if http_client_factory is not None else _http_client()
     request_headers = headers(api_key=api_key, client_options=client_options)
     timeout = timeout_seconds(client_options)
 
     try:
-        if timeout is not None:
-            response = await client.request(
-                method,
-                url,
-                headers=request_headers,
-                json=json_body,
-                timeout=timeout,
-            )
-        else:
-            response = await client.request(
-                method,
-                url,
-                headers=request_headers,
-                json=json_body,
-            )
-    except httpx.TimeoutException as error:
-        raise mark_provider_error(
-            error=GenkitError(
-                status='DEADLINE_EXCEEDED',
-                message=f'Request to {url} exceeded the configured timeout: {error}',
-            )
-        ) from error
-    # A refused or dropped connection has no known status, so it propagates
-    # as is and retry treats it as unclassified.
+        response = await client.request(
+            method,
+            url,
+            headers=request_headers,
+            json=json_body,
+            timeout=timeout if timeout is not None else NO_TIMEOUT,
+        )
+    except TRANSPORT_ERRORS as error:
+        raise transport_error(error) from error
 
     if response.is_success:
         if not response.content:
@@ -211,19 +196,9 @@ async def request(
     except json.JSONDecodeError:
         pass
 
-    retry_after_header = response.headers.get('retry-after')
-    retry_after_ms = parse_retry_after_ms(retry_after_header) if retry_after_header else None
-    response_metadata: ErrorResponseMetadata | None = None
-    if retry_after_ms is not None:
-        response_metadata = cast(ErrorResponseMetadata, {'retry_after_ms': retry_after_ms})
-
-    raise mark_provider_error(
-        error=GenkitError(
-            status=from_http_code(response.status_code),
-            message=(
-                f'Request to {url} failed with HTTP {response.status_code} {response.reason_phrase}: {error_message}'
-            ),
-            details=error_detail,
-            response_metadata=response_metadata,
-        )
-    )
+    message = f'Request to {url} failed with HTTP {response.status_code} {response.reason_phrase}: {error_message}'
+    cause = httpx.HTTPStatusError(message, request=httpx.Request(method, url), response=response)
+    error = provider_error(cause, http_status=response.status_code, headers=response.headers, message=message)
+    if isinstance(error_detail, Mapping):
+        error.details.update(error_detail)
+    raise error from cause

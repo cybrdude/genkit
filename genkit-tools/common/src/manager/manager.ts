@@ -15,20 +15,20 @@
  */
 
 import axios, { type AxiosError } from 'axios';
-import chokidar from 'chokidar';
+import * as chokidar from 'chokidar';
 import EventEmitter from 'events';
 import * as fsSync from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
-import { GenkitError } from '../types';
 import {
   RunActionResponseSchema,
   type Action,
   type RunActionResponse,
-} from '../types/action';
-import * as apis from '../types/apis';
-import type { TraceData } from '../types/trace';
-import { logger } from '../utils/logger';
+} from '../types/action.js';
+import * as apis from '../types/apis.js';
+import type { GenkitError } from '../types/index.js';
+import type { TraceData } from '../types/trace.js';
+import { logger } from '../utils/logger.js';
 import {
   checkServerHealth,
   findRuntimesDir,
@@ -38,15 +38,18 @@ import {
   removeToolsInfoFile,
   retriable,
   type DevToolsInfo,
-} from '../utils/utils';
-import { ProcessManager } from './process-manager';
-import { REFLECTION_SECRET_HEADER, secretForRuntime } from './reflection-auth';
+} from '../utils/utils.js';
+import type { ProcessManager } from './process-manager.js';
+import {
+  REFLECTION_SECRET_HEADER,
+  secretForRuntime,
+} from './reflection-auth.js';
 import {
   GenkitToolsError,
   RuntimeEvent,
   type RuntimeInfo,
   type StreamingCallback,
-} from './types';
+} from './types.js';
 
 const STREAM_DELIMITER = '\n';
 const HEALTH_CHECK_INTERVAL = 5000;
@@ -75,6 +78,14 @@ export interface RuntimeManagerOptions {
    * v2: required in every runtime's `register`. Undefined disables auth.
    */
   reflectionSecret?: string;
+  /**
+   * When true, the manager keeps `telemetryServerUrl` for its own Dev UI reads
+   * but does not hand it to the runtime over the reflection handshake. This
+   * keeps Genkit's native direct-export instrumentation off, so only what the
+   * app's own OTel SDK exports (e.g. via `genkit start --experimental-use-otel`)
+   * reaches the telemetry server. Defaults to false.
+   */
+  suppressRuntimeTelemetry?: boolean;
 }
 
 export abstract class BaseRuntimeManager {
@@ -82,8 +93,20 @@ export abstract class BaseRuntimeManager {
     readonly telemetryServerUrl: string | undefined,
     readonly projectRoot: string,
     readonly processManager?: ProcessManager,
-    readonly disableRealtimeTelemetry: boolean = false
+    readonly disableRealtimeTelemetry: boolean = false,
+    readonly suppressRuntimeTelemetry: boolean = false
   ) {}
+
+  /**
+   * Telemetry server URL to hand to runtimes over the reflection handshake.
+   * Withheld under `suppressRuntimeTelemetry` (--experimental-use-otel) so the
+   * runtime keeps native direct export off; `telemetryServerUrl` itself is
+   * still used for the manager's own Dev UI reads. Every handshake path must
+   * go through this so they can't drift apart.
+   */
+  get runtimeTelemetryServerUrl(): string | undefined {
+    return this.suppressRuntimeTelemetry ? undefined : this.telemetryServerUrl;
+  }
 
   abstract listRuntimes(): RuntimeInfo[];
   abstract getRuntimeById(id: string): RuntimeInfo | undefined;
@@ -343,13 +366,15 @@ export class RuntimeManager extends BaseRuntimeManager {
     projectRoot: string,
     processManager?: ProcessManager,
     disableRealtimeTelemetry?: boolean,
-    private readonly reflectionSecret?: string
+    private readonly reflectionSecret?: string,
+    suppressRuntimeTelemetry?: boolean
   ) {
     super(
       telemetryServerUrl,
       projectRoot,
       processManager,
-      disableRealtimeTelemetry
+      disableRealtimeTelemetry,
+      suppressRuntimeTelemetry
     );
   }
 
@@ -360,7 +385,7 @@ export class RuntimeManager extends BaseRuntimeManager {
     options: RuntimeManagerOptions
   ): Promise<BaseRuntimeManager> {
     if (options.experimentalReflectionV2) {
-      const { RuntimeManagerV2 } = await import('./manager-v2');
+      const { RuntimeManagerV2 } = await import('./manager-v2.js');
       return RuntimeManagerV2.create(options);
     }
 
@@ -370,15 +395,15 @@ export class RuntimeManager extends BaseRuntimeManager {
       options.projectRoot,
       options.processManager,
       options.disableRealtimeTelemetry,
-      options.reflectionSecret
+      options.reflectionSecret,
+      options.suppressRuntimeTelemetry
     );
     await manager.setupRuntimesWatcher();
     await manager.setupDevUiWatcher();
     if (manager.manageHealth) {
-      manager.healthCheckInterval = setInterval(
-        async () => await manager.performHealthChecks(),
-        HEALTH_CHECK_INTERVAL
-      );
+      manager.healthCheckInterval = setInterval(() => {
+        void manager.performHealthChecks();
+      }, HEALTH_CHECK_INTERVAL);
     }
     return manager;
   }
@@ -532,7 +557,7 @@ export class RuntimeManager extends BaseRuntimeManager {
     input: apis.RunActionRequest,
     streamingCallback?: StreamingCallback<any>,
     onTraceId?: (traceId: string) => void,
-    inputStream?: AsyncIterable<any>
+    _inputStream?: AsyncIterable<any>
   ): Promise<RunActionResponse> {
     const runtime = input.runtimeId
       ? this.getRuntimeById(input.runtimeId)
@@ -740,7 +765,7 @@ export class RuntimeManager extends BaseRuntimeManager {
         (error.data as any).statusCode = 404;
         throw error;
       }
-      throw this.httpErrorHandler(axiosError);
+      this.httpErrorHandler(axiosError);
     }
   }
 
@@ -752,7 +777,7 @@ export class RuntimeManager extends BaseRuntimeManager {
       await axios.post(
         `${runtime.reflectionServerUrl}/api/notify`,
         {
-          telemetryServerUrl: this.telemetryServerUrl,
+          telemetryServerUrl: this.runtimeTelemetryServerUrl,
           reflectionApiSpecVersion: GENKIT_REFLECTION_API_SPEC_VERSION,
         },
         { headers: this.authHeaders(runtime) }
@@ -792,7 +817,9 @@ export class RuntimeManager extends BaseRuntimeManager {
         ignoreInitial: false,
       });
       this.watchers.push(watcher);
-      watcher.on('add', (filePath) => this.handleNewRuntime(filePath));
+      watcher.on('add', (filePath) => {
+        void this.handleNewRuntime(filePath);
+      });
       if (this.manageHealth) {
         watcher.on('unlink', (filePath) => this.handleRemovedRuntime(filePath));
       }
@@ -817,7 +844,9 @@ export class RuntimeManager extends BaseRuntimeManager {
         ignoreInitial: false,
       });
       this.watchers.push(watcher);
-      watcher.on('add', (filePath) => this.handleNewDevUi(filePath));
+      watcher.on('add', (filePath) => {
+        void this.handleNewDevUi(filePath);
+      });
       if (this.manageHealth) {
         watcher.on('unlink', (filePath) => this.handleRemovedDevUi(filePath));
       }
@@ -913,7 +942,7 @@ export class RuntimeManager extends BaseRuntimeManager {
           )
         ) {
           if (
-            runtimeInfo.reflectionApiSpecVersion !=
+            runtimeInfo.reflectionApiSpecVersion !==
             GENKIT_REFLECTION_API_SPEC_VERSION
           ) {
             if (
@@ -997,7 +1026,7 @@ export class RuntimeManager extends BaseRuntimeManager {
         const body = await this.streamToString(error.response.data);
         try {
           error.response.data = JSON.parse(body);
-        } catch (e) {
+        } catch {
           error.response.data = {
             message: body || 'Unknown error',
           };

@@ -22,8 +22,9 @@ import {
   stackTraceSpans,
 } from '@genkit-ai/tools-common/utils';
 import { Command } from 'commander';
-import { runWithManager } from '../utils/manager-utils';
-import { parsePositiveInt, parseTraceStatus } from '../utils/option-parsers';
+import { runWithManager } from '../utils/manager-utils.js';
+import { parsePositiveInt, parseTraceStatus } from '../utils/option-parsers.js';
+import { writeStderr, writeStdout } from '../utils/output.js';
 
 function formatTruncated(val: any, maxLen = 100): string {
   if (val === undefined) return '';
@@ -38,6 +39,7 @@ export interface TraceListOptions {
   status?: number;
   type?: string;
   name?: string;
+  sessionId?: string;
   continuationToken?: string;
 }
 
@@ -56,6 +58,7 @@ export const traceList = new Command('trace:list')
   .option('--status <status>', 'filter by root span status', parseTraceStatus)
   .option('--type <type>', 'filter by root span type')
   .option('--name <name>', 'filter by root span name')
+  .option('--session-id <sessionId>', 'filter by agent session ID')
   .option('--continuation-token <token>', 'continuation token for pagination')
   .action(async (options: TraceListOptions) => {
     const projectRoot = await findProjectRoot();
@@ -72,6 +75,9 @@ export const traceList = new Command('trace:list')
         if (options.name) {
           eqFilter['name'] = [options.name];
         }
+        if (options.sessionId) {
+          eqFilter['sessionId'] = [options.sessionId];
+        }
 
         const filter: TraceQueryFilter = {
           eq: Object.keys(eqFilter).length > 0 ? eqFilter : undefined,
@@ -87,11 +93,11 @@ export const traceList = new Command('trace:list')
         const response = await manager.listTraces(listRequest);
 
         if (!response || !response.traces || response.traces.length === 0) {
-          logger.info('No traces found.');
+          writeStderr('No traces found.');
           return;
         }
 
-        console.log(
+        writeStderr(
           `Found ${response.traces.length} trace${response.traces.length === 1 ? '' : 's'}:\n`
         );
 
@@ -127,25 +133,25 @@ export const traceList = new Command('trace:list')
             outputStr = formatTruncated(attrs['genkit:output']);
           }
 
-          console.log(`ID:       ${trace.traceId}`);
-          console.log(`Type:     ${type}`);
-          console.log(`Name:     ${trace.displayName || 'unknown'}`);
-          console.log(`Status:   ${status}`);
-          console.log(`Time:     ${time}`);
-          console.log(`Duration: ${duration}`);
-          if (inputStr) console.log(`Input:    ${inputStr}`);
-          if (outputStr) console.log(`Output:   ${outputStr}`);
+          writeStdout(`ID:       ${trace.traceId}`);
+          writeStdout(`Type:     ${type}`);
+          writeStdout(`Name:     ${trace.displayName || 'unknown'}`);
+          writeStdout(`Status:   ${status}`);
+          writeStdout(`Time:     ${time}`);
+          writeStdout(`Duration: ${duration}`);
+          if (inputStr) writeStdout(`Input:    ${inputStr}`);
+          if (outputStr) writeStdout(`Output:   ${outputStr}`);
 
-          console.log('---');
+          writeStdout('---');
         });
 
         if (response.continuationToken) {
-          console.log(
+          writeStderr(
             `\nTo get the next page, use: --continuation-token ${response.continuationToken}`
           );
         }
 
-        console.log(
+        writeStderr(
           `\nTip: Use "genkit trace:get <traceId>" to view full trace details.`
         );
       } catch (e) {

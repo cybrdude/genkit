@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from genkit import (
     Document,
+    FlowContext,
     Genkit,
     GenkitError,
     Interrupt,
@@ -22,29 +23,33 @@ from genkit import (
     ModelResponseChunk,
     Part,
 )
-from genkit._ai._formats._types import FormatDef, Formatter, FormatterConfig
 from genkit._ai._model import text_from_message
-from genkit._core._action import ActionKind, ActionRunContext
+from genkit._core._action import ActionKind
 from genkit._core._model import ModelRequest, OutputConfig
+from genkit._core._operation import Operation
 from genkit._core._typing import (
-    BaseDataPoint,
-    Details,
-    EvalFnResponse,
-    EvalRequest,
-    EvalResponse,
-    EvalStatusEnum,
+    ConstrainedSupport,
+    EvaluatorRequest,
+    EvaluatorResponse,
     FinishReason,
+    MiddlewareRef,
     ModelInfo,
-    Operation,
+    ModelSupports,
     Role,
     Score,
-    Supports,
     ToolDefinition,
     ToolRequest,
     ToolResponse,
 )
-from genkit.evaluator import EvaluatorRef, evaluator_ref
-from genkit.middleware import BaseMiddleware, GenerateMiddlewareContext, MiddlewareRef, ModelHookParams
+from genkit.evaluator import (
+    BaseDataPoint,
+    EvaluatorRef,
+    ScoreDetails,
+    ScoreStatus,
+)
+from genkit.formats import FormatHandler, Formatter, FormatterConfig
+from genkit.middleware import Middleware, MiddlewareContext, ModelHookParams
+from genkit.model import ModelContext
 from genkit.testing import (
     EchoModel,
     ScriptedModel,
@@ -64,12 +69,40 @@ def _ok_schema_response() -> ModelResponse:
     )
 
 
+# What the json format adds to the prompt for the foo/bar TestSchema.
+_FOO_BAR_JSON_INSTRUCTIONS = (
+    'Output should be in JSON format and conform to the '
+    'following schema:\n\n```\n{\n  "properties": {\n    '
+    '"foo": {\n      "anyOf": [\n        {\n          '
+    '"type": "integer"\n        },\n        {\n          '
+    '"type": "null"\n        }\n      ],\n      '
+    '"default": null,\n      "description": "foo field",\n      '
+    '"title": "Foo"\n    },\n    "bar": {\n      '
+    '"anyOf": [\n        {\n          "type": "string"\n        },\n        '
+    '{\n          "type": "null"\n        }\n      ],\n      '
+    '"default": null,\n      "description": "bar field",\n      '
+    '"title": "Bar"\n    }\n  },\n  "title": "TestSchema",\n  '
+    '"type": "object"\n}\n```\n'
+)
+
+
 @pytest.fixture
 def setup_test() -> SetupFixture:
     """Setup a test fixture for the veneer tests."""
     ai = Genkit(model='echoModel')
 
-    pm, _ = define_scripted_model(ai)
+    # The scripted model declares native JSON mode, like Gemini, Claude, and gpt-4o.
+    # The echo model declares nothing, so JSON requests to it carry the schema text.
+    pm = ScriptedModel()
+
+    async def scripted_fn(request: ModelRequest, ctx: ModelContext) -> ModelResponse:
+        return await pm.model_fn(request, ctx)
+
+    ai.define_model(
+        name='scriptedModel',
+        fn=scripted_fn,
+        info=ModelInfo(supports=ModelSupports(constrained=ConstrainedSupport.ALL)),
+    )
     echo, _ = define_echo_model(ai)
 
     return (ai, echo, pm)
@@ -959,7 +992,7 @@ async def test_generate_defaults_to_json_format(
 async def test_generate_json_format_unconstrained(
     setup_test: SetupFixture,
 ) -> None:
-    """When Output is provided, format will default to json."""
+    """Unconstrained json puts the schema in the prompt, since nothing else enforces it."""
     ai, _, pm, *_ = setup_test
     pm.responses = [_ok_schema_response(), _ok_schema_response()]
 
@@ -969,7 +1002,13 @@ async def test_generate_json_format_unconstrained(
 
     want = ModelRequest(
         messages=[
-            Message(role=Role.USER, content=[Part.from_text('hi')]),
+            Message(
+                role=Role.USER,
+                content=[
+                    Part.from_text('hi'),
+                    Part.from_text(_FOO_BAR_JSON_INSTRUCTIONS, metadata={'purpose': 'output'}),
+                ],
+            ),
         ],
         config={},  # type: ignore[arg-type]
         tools=[],
@@ -1025,12 +1064,12 @@ async def test_generate_with_middleware() -> None:
     define_echo_model(ai)
 
     @ai.middleware(name='pre_mw')
-    class PreMiddleware(BaseMiddleware):
+    class PreMiddleware(Middleware):
         async def wrap_model(
             self,
             params: ModelHookParams,
-            ctx: GenerateMiddlewareContext,
-            next_fn: Callable[[ModelHookParams, GenerateMiddlewareContext], Awaitable[ModelResponse]],
+            ctx: MiddlewareContext,
+            next_fn: Callable[[ModelHookParams, MiddlewareContext], Awaitable[ModelResponse]],
         ) -> ModelResponse:
             txt = ''.join(text_from_message(m) for m in params.request.messages)
             return await next_fn(
@@ -1045,12 +1084,12 @@ async def test_generate_with_middleware() -> None:
             )
 
     @ai.middleware(name='post_mw')
-    class PostMiddleware(BaseMiddleware):
+    class PostMiddleware(Middleware):
         async def wrap_model(
             self,
             params: ModelHookParams,
-            ctx: GenerateMiddlewareContext,
-            next_fn: Callable[[ModelHookParams, GenerateMiddlewareContext], Awaitable[ModelResponse]],
+            ctx: MiddlewareContext,
+            next_fn: Callable[[ModelHookParams, MiddlewareContext], Awaitable[ModelResponse]],
         ) -> ModelResponse:
             resp: ModelResponse = await next_fn(params, ctx)
             assert resp.message is not None
@@ -1065,7 +1104,7 @@ async def test_generate_with_middleware() -> None:
     response = await ai.generate(
         model='echoModel',
         prompt='hi',
-        use=[MiddlewareRef(name='pre_mw'), MiddlewareRef(name='post_mw')],
+        use=cast(Any, [MiddlewareRef(name='pre_mw'), MiddlewareRef(name='post_mw')]),
     )
 
     assert response.text == want
@@ -1073,7 +1112,7 @@ async def test_generate_with_middleware() -> None:
     stream_result = ai.generate_stream(
         model='echoModel',
         prompt='hi',
-        use=[MiddlewareRef(name='pre_mw'), MiddlewareRef(name='post_mw')],
+        use=cast(Any, [MiddlewareRef(name='pre_mw'), MiddlewareRef(name='post_mw')]),
     )
 
     assert (await stream_result.response).text == want
@@ -1087,12 +1126,12 @@ async def test_generate_passes_through_current_action_context() -> None:
     define_echo_model(ai)
 
     @ai.middleware(name='inject_ctx')
-    class InjectContextMiddleware(BaseMiddleware):
+    class InjectContextMiddleware(Middleware):
         async def wrap_model(
             self,
             params: ModelHookParams,
-            ctx: GenerateMiddlewareContext,
-            next_fn: Callable[[ModelHookParams, GenerateMiddlewareContext], Awaitable[ModelResponse]],
+            ctx: MiddlewareContext,
+            next_fn: Callable[[ModelHookParams, MiddlewareContext], Awaitable[ModelResponse]],
         ) -> ModelResponse:
             txt = ''.join(text_from_message(m) for m in params.request.messages)
             return await next_fn(
@@ -1101,7 +1140,7 @@ async def test_generate_passes_through_current_action_context() -> None:
                         messages=[
                             Message(
                                 role=Role.USER,
-                                content=[Part.from_text(f'{txt} {ctx.custom_context}')],
+                                content=[Part.from_text(f'{txt} {ctx.context}')],
                             ),
                         ],
                     ),
@@ -1113,10 +1152,10 @@ async def test_generate_passes_through_current_action_context() -> None:
         return await ai.generate(
             model='echoModel',
             prompt='hi',
-            use=[MiddlewareRef(name='inject_ctx')],
+            use=cast(Any, [MiddlewareRef(name='inject_ctx')]),
         )
 
-    action = ai.registry.register_action(name='test_action', kind=ActionKind.CUSTOM, fn=action_fn)
+    action = ai._registry.register_action(name='test_action', kind=ActionKind.CUSTOM, fn=action_fn)
     action_response = await action.run(context={'foo': 'bar'})
 
     assert action_response.response.text == '''[ECHO] user: "hi {'foo': 'bar'}"'''
@@ -1130,12 +1169,12 @@ async def test_generate_uses_explicitly_passed_in_context() -> None:
     define_echo_model(ai)
 
     @ai.middleware(name='inject_ctx')
-    class InjectContextMiddleware(BaseMiddleware):
+    class InjectContextMiddleware(Middleware):
         async def wrap_model(
             self,
             params: ModelHookParams,
-            ctx: GenerateMiddlewareContext,
-            next_fn: Callable[[ModelHookParams, GenerateMiddlewareContext], Awaitable[ModelResponse]],
+            ctx: MiddlewareContext,
+            next_fn: Callable[[ModelHookParams, MiddlewareContext], Awaitable[ModelResponse]],
         ) -> ModelResponse:
             txt = ''.join(text_from_message(m) for m in params.request.messages)
             return await next_fn(
@@ -1144,7 +1183,7 @@ async def test_generate_uses_explicitly_passed_in_context() -> None:
                         messages=[
                             Message(
                                 role=Role.USER,
-                                content=[Part.from_text(f'{txt} {ctx.custom_context}')],
+                                content=[Part.from_text(f'{txt} {ctx.context}')],
                             ),
                         ],
                     ),
@@ -1156,11 +1195,11 @@ async def test_generate_uses_explicitly_passed_in_context() -> None:
         return await ai.generate(
             model='echoModel',
             prompt='hi',
-            use=[MiddlewareRef(name='inject_ctx')],
+            use=cast(Any, [MiddlewareRef(name='inject_ctx')]),
             context={'bar': 'baz'},
         )
 
-    action = ai.registry.register_action(name='test_action', kind=ActionKind.CUSTOM, fn=action_fn)
+    action = ai._registry.register_action(name='test_action', kind=ActionKind.CUSTOM, fn=action_fn)
     action_response = await action.run(context={'foo': 'bar'})
 
     assert action_response.response.text == '''[ECHO] user: "hi {'bar': 'baz'}"'''
@@ -1173,12 +1212,12 @@ async def test_generate_uses_inline_middleware_instance_with_context() -> None:
     define_scripted_model(ai)
     define_echo_model(ai)
 
-    class InjectContextMiddleware(BaseMiddleware):
+    class InjectContextMiddleware(Middleware):
         async def wrap_model(
             self,
             params: ModelHookParams,
-            ctx: GenerateMiddlewareContext,
-            next_fn: Callable[[ModelHookParams, GenerateMiddlewareContext], Awaitable[ModelResponse]],
+            ctx: MiddlewareContext,
+            next_fn: Callable[[ModelHookParams, MiddlewareContext], Awaitable[ModelResponse]],
         ) -> ModelResponse:
             txt = ''.join(text_from_message(m) for m in params.request.messages)
             return await next_fn(
@@ -1187,7 +1226,7 @@ async def test_generate_uses_inline_middleware_instance_with_context() -> None:
                         messages=[
                             Message(
                                 role=Role.USER,
-                                content=[Part.from_text(f'{txt} {ctx.custom_context}')],
+                                content=[Part.from_text(f'{txt} {ctx.context}')],
                             ),
                         ],
                     ),
@@ -1203,7 +1242,7 @@ async def test_generate_uses_inline_middleware_instance_with_context() -> None:
             context={'bar': 'baz'},
         )
 
-    action = ai.registry.register_action(name='test_action', kind=ActionKind.CUSTOM, fn=action_fn)
+    action = ai._registry.register_action(name='test_action', kind=ActionKind.CUSTOM, fn=action_fn)
     action_response = await action.run(context={'foo': 'bar'})
 
     assert action_response.response.text == '''[ECHO] user: "hi {'bar': 'baz'}"'''
@@ -1222,20 +1261,7 @@ async def test_generate_json_format_unconstrained_with_instructions(
         bar: str | None = Field(None, description='bar field')
 
     # Explicit instructions text to inject (matches formatter output for this schema)
-    instructions_text = (
-        'Output should be in JSON format and conform to the '
-        'following schema:\n\n```\n{\n  "properties": {\n    '
-        '"foo": {\n      "anyOf": [\n        {\n          '
-        '"type": "integer"\n        },\n        {\n          '
-        '"type": "null"\n        }\n      ],\n      '
-        '"default": null,\n      "description": "foo field",\n      '
-        '"title": "Foo"\n    },\n    "bar": {\n      '
-        '"anyOf": [\n        {\n          "type": "string"\n        },\n        '
-        '{\n          "type": "null"\n        }\n      ],\n      '
-        '"default": null,\n      "description": "bar field",\n      '
-        '"title": "Bar"\n    }\n  },\n  "title": "TestSchema",\n  '
-        '"type": "object"\n}\n```\n'
-    )
+    instructions_text = _FOO_BAR_JSON_INSTRUCTIONS
 
     want = ModelRequest(
         messages=[
@@ -1301,9 +1327,8 @@ async def test_generate_output_instructions_true_injects_standard(
 ) -> None:
     """``output_instructions=True`` injects the format's standard instructions.
 
-    ``json`` defaults to not injecting (it leans on native constrained output), so
-    passing ``True`` is how a caller opts back into the schema instructions -- e.g.
-    when running unconstrained against a model without native structured output.
+    Natively constrained ``json`` leaves them out by default, so ``True`` is how a
+    caller puts the schema text back in alongside native mode.
     """
     ai, _, pm, *_ = setup_test
     pm.responses = [_ok_schema_response(), _ok_schema_response()]
@@ -1315,25 +1340,25 @@ async def test_generate_output_instructions_true_injects_standard(
         msg = resp.request.messages[0]
         return [p for p in msg.content if (p.metadata or {}).get('purpose') == 'output']
 
-    # True -> the standard schema preamble is injected.
+    # 1. True -> the standard schema preamble is injected, even under native mode.
     on = await ai.generate(
         model='scriptedModel',
         prompt='hi',
         output_schema=TestSchema,
-        output_constrained=False,
         output_instructions=True,
     )
+    assert on.request is not None and on.request.output is not None
+    assert on.request.output.constrained is True
     injected = output_parts(on)
     assert len(injected) == 1
     injected_text = injected[0].text or ''
     assert 'Output should be in JSON format and conform to the following schema' in injected_text
 
-    # Unset -> json's default (False) means nothing is injected.
+    # 2. Unset -> native mode enforces the schema, so nothing is injected.
     off = await ai.generate(
         model='scriptedModel',
         prompt='hi',
         output_schema=TestSchema,
-        output_constrained=False,
     )
     assert output_parts(off) == []
 
@@ -1384,7 +1409,7 @@ async def test_generate_simulates_doc_grounding(
     assert resp.request.messages[0] == clean_msg
 
 
-class MockBananaFormat(FormatDef):
+class MockBananaFormat(Formatter):
     """Mock format for testing the format."""
 
     def __init__(self) -> None:
@@ -1398,7 +1423,7 @@ class MockBananaFormat(FormatDef):
             ),
         )
 
-    def handle(self, schema: dict[str, Any] | None) -> Formatter:
+    def handle(self, schema: dict[str, Any] | None) -> FormatHandler:
         """Handle the format."""
 
         def message_parser(msg: Message) -> Any:  # noqa: ANN401
@@ -1418,7 +1443,7 @@ class MockBananaFormat(FormatDef):
         if schema:
             instructions = f'schema: {json.dumps(schema)}'
 
-        return Formatter(
+        return FormatHandler(
             chunk_parser=chunk_parser,
             message_parser=message_parser,
             instructions=instructions,
@@ -1469,25 +1494,10 @@ async def test_define_format(setup_test: SetupFixture) -> None:
     assert response.output == TestSchema(foo=1, bar='banana model says')
     assert chunks == ['banana chunk 1', 'banana chunk 2', 'banana chunk 3']
 
+    # banana sends format='json' with constrained=True, and the scripted model has native
+    # JSON mode, so the format's instructions stay out of the prompt, same as built-in json.
     assert response.request == ModelRequest(
-        messages=[
-            Message(
-                role=Role.USER,
-                content=[
-                    Part.from_text('hi'),
-                    Part.from_text(
-                        (
-                            'schema: {"properties": {"foo": {"anyOf": [{"type": "integer"}, '
-                            '{"type": "null"}], "default": null, "description": "foo field", '
-                            '"title": "Foo"}, "bar": {"anyOf": [{"type": "string"}, '
-                            '{"type": "null"}], "default": null, "description": "bar field", '
-                            '"title": "Bar"}}, "title": "TestSchema", "type": "object"}'
-                        ),
-                        metadata={'purpose': 'output'},
-                    ),
-                ],
-            ),
-        ],
+        messages=[Message(role=Role.USER, content=[Part.from_text('hi')])],
         config={},  # type: ignore[arg-type]
         tools=[],
         output=OutputConfig(
@@ -1520,7 +1530,7 @@ def test_define_model_default_metadata(setup_test: SetupFixture) -> None:
     """Test that the define model function works."""
     ai, _, _, *_ = setup_test
 
-    async def foo_model_fn(request: ModelRequest, ctx: ActionRunContext) -> ModelResponse:
+    async def foo_model_fn(request: ModelRequest, ctx: ModelContext) -> ModelResponse:
         return ModelResponse(message=Message(role=Role.MODEL, content=[Part.from_text('banana!')]))
 
     action = ai.define_model(
@@ -1541,7 +1551,7 @@ def test_define_model_with_schema(setup_test: SetupFixture) -> None:
         field_a: str = Field(description='a field')
         field_b: str = Field(description='b field')
 
-    async def foo_model_fn(request: ModelRequest, ctx: ActionRunContext) -> ModelResponse:
+    async def foo_model_fn(request: ModelRequest, ctx: ModelContext) -> ModelResponse:
         return ModelResponse(message=Message(role=Role.MODEL, content=[Part.from_text('banana!')]))
 
     action = ai.define_model(
@@ -1578,7 +1588,7 @@ def test_define_model_with_info(setup_test: SetupFixture) -> None:
     """Test that the define model function with info works."""
     ai, _, _, *_ = setup_test
 
-    async def foo_model_fn(request: ModelRequest, ctx: ActionRunContext) -> ModelResponse:
+    async def foo_model_fn(request: ModelRequest, ctx: ModelContext) -> ModelResponse:
         return ModelResponse(message=Message(role=Role.MODEL, content=[Part.from_text('banana!')]))
 
     action = ai.define_model(
@@ -1586,7 +1596,7 @@ def test_define_model_with_info(setup_test: SetupFixture) -> None:
         fn=foo_model_fn,
         info=ModelInfo(
             label='Foo Bar',
-            supports=Supports(multiturn=True, tools=True, system_role=True),
+            supports=ModelSupports(multiturn=True, tools=True, system_role=True),
         ),
     )
     assert action.metadata['model'] == {
@@ -1599,14 +1609,15 @@ def test_define_model_with_info(setup_test: SetupFixture) -> None:
     }
 
 
-def test_define_evaluator_simple(setup_test: SetupFixture) -> None:
-    """Test that the define evaluator function works."""
+@pytest.mark.asyncio
+async def test_define_evaluator_simple(setup_test: SetupFixture) -> None:
+    """ai.define_evaluator(...) registers the evaluator, so ai.evaluate(evaluator='my_eval') scores each row."""
     ai, _, _, *_ = setup_test
 
-    async def my_eval_fn(datapoint: BaseDataPoint, options: dict[str, Any] | None = None) -> EvalFnResponse:
-        return EvalFnResponse(
+    async def my_eval_fn(datapoint: BaseDataPoint, options: dict[str, Any] | None = None) -> EvaluatorResponse:
+        return EvaluatorResponse(
             test_case_id=datapoint.test_case_id or '',
-            evaluation=[Score(score=True, details=Details(reasoning='I think it is true'))],
+            evaluation=[Score(score=True, details=ScoreDetails(reasoning='I think it is true'))],
         )
 
     action = ai.define_evaluator(
@@ -1622,6 +1633,10 @@ def test_define_evaluator_simple(setup_test: SetupFixture) -> None:
         'evaluatorDisplayName': 'Test evaluator',
         'evaluatorIsBilled': False,
     }
+    results = await ai.evaluate(evaluator='my_eval', dataset=_two_rows())
+    assert [row.test_case_id for row in results] == ['case1', 'case2']
+    assert [score.score for score in results[0].evaluation] == [True]
+    assert [score.score for score in results[1].evaluation] == [True]
 
 
 def test_define_evaluator_custom_config(setup_test: SetupFixture) -> None:
@@ -1631,11 +1646,11 @@ def test_define_evaluator_custom_config(setup_test: SetupFixture) -> None:
     class CustomOption(BaseModel):
         foo_bar: str = Field('baz', description='foo_bar field')
 
-    async def my_eval_fn(datapoint: BaseDataPoint, options: dict[str, Any] | None = None) -> EvalFnResponse:
-        return EvalFnResponse(
+    async def my_eval_fn(datapoint: BaseDataPoint, options: dict[str, Any] | None = None) -> EvaluatorResponse:
+        return EvaluatorResponse(
             test_case_id=datapoint.test_case_id or '',
             evaluation=[
-                Score(score=True, details=Details(reasoning=options.get('foo_bar', 'baz') if options else 'baz'))
+                Score(score=True, details=ScoreDetails(reasoning=options.get('foo_bar', 'baz') if options else 'baz'))
             ],
         )
 
@@ -1666,22 +1681,26 @@ def test_define_evaluator_custom_config(setup_test: SetupFixture) -> None:
         },
     }
 
+    listed = action._action_metadata()
+    assert listed.action_type == ActionKind.EVALUATOR
+    assert listed.metadata == {'evaluator': action.metadata['evaluator']}
+
 
 def test_define_batch_evaluator(setup_test: SetupFixture) -> None:
     """Test that the define batch evaluator function works."""
     ai, _, _, *_ = setup_test
 
-    async def my_eval_fn(req: EvalRequest) -> list[EvalFnResponse]:
-        eval_responses: list[EvalFnResponse] = []
+    async def my_eval_fn(req: EvaluatorRequest) -> list[EvaluatorResponse]:
+        eval_responses: list[EvaluatorResponse] = []
         for index in range(len(req.dataset)):
             datapoint = req.dataset[index]
             eval_responses.append(
-                EvalFnResponse(
+                EvaluatorResponse(
                     test_case_id=f'testCase{index}',
                     evaluation=[
                         Score(
                             score=True,
-                            details=Details(reasoning=f'I think {datapoint.input} is true'),
+                            details=ScoreDetails(reasoning=f'I think {datapoint.input} is true'),
                         )
                     ],
                 )
@@ -1710,10 +1729,10 @@ async def test_batch_evaluator_run_reads_options_from_the_request(setup_test: Se
     ai, *_ = setup_test
     seen: list[object] = []
 
-    async def my_eval(req: EvalRequest) -> list[EvalFnResponse]:
+    async def my_eval(req: EvaluatorRequest) -> list[EvaluatorResponse]:
         seen.append(req.options)
         return [
-            EvalFnResponse(
+            EvaluatorResponse(
                 test_case_id=req.dataset[0].test_case_id or '',
                 evaluation=[Score(score=True)],
             )
@@ -1726,7 +1745,7 @@ async def test_batch_evaluator_run_reads_options_from_the_request(setup_test: Se
         fn=my_eval,
     )
     result = await action.run(
-        EvalRequest(
+        EvaluatorRequest(
             dataset=[BaseDataPoint(input='hi', output='hi', test_case_id='case1')],
             eval_run_id='run-1',
             options={'threshold': 0.8},
@@ -1741,7 +1760,7 @@ def test_batch_evaluator_with_second_parameter_raises_type_error(setup_test: Set
     """`(req, options)` raises at definition: options live on the request."""
     ai, *_ = setup_test
 
-    async def my_eval(req: EvalRequest, options: object | None) -> list[EvalFnResponse]:
+    async def my_eval(req: EvaluatorRequest, options: object | None) -> list[EvaluatorResponse]:
         return []
 
     with pytest.raises(TypeError, match="evaluator 'my_eval' takes one input, but 'options' is a second parameter"):
@@ -1757,7 +1776,7 @@ def test_sync_batch_evaluator_raises_type_error_at_definition(setup_test: SetupF
     """A sync batch fn raises at definition, not when the first run awaits its list."""
     ai, *_ = setup_test
 
-    def my_eval(req: EvalRequest) -> list[EvalFnResponse]:
+    def my_eval(req: EvaluatorRequest) -> list[EvaluatorResponse]:
         return []
 
     with pytest.raises(TypeError, match="Got sync function for 'my_eval'"):
@@ -1770,30 +1789,12 @@ def test_sync_batch_evaluator_raises_type_error_at_definition(setup_test: SetupF
 
 
 @pytest.mark.asyncio
-async def test_evaluate_batch_evaluator_returning_eval_response_returns_its_rows(setup_test: SetupFixture) -> None:
-    """A batch fn that returns an EvalResponse gives ai.evaluate the same rows as one returning a list."""
-    ai, *_ = setup_test
-
-    async def my_eval(req: EvalRequest) -> EvalResponse:
-        return EvalResponse([
-            EvalFnResponse(test_case_id=row.test_case_id or '', evaluation=[Score(score=True)]) for row in req.dataset
-        ])
-
-    ai.define_batch_evaluator(name='resp_eval', display_name='resp_eval', definition='returns model', fn=my_eval)
-
-    results = await ai.evaluate(evaluator='resp_eval', dataset=_two_rows())
-
-    assert [row.test_case_id for row in results] == ['case1', 'case2']
-    assert [score.score for score in results[0].evaluation] == [True]
-
-
-@pytest.mark.asyncio
 async def test_define_sync_flow(setup_test: SetupFixture) -> None:
     """Test defining an async flow (renamed from sync test - sync flows no longer supported)."""
     ai, _, _, *_ = setup_test
 
     @ai.flow()
-    async def my_flow(input: str, ctx: ActionRunContext) -> str:
+    async def my_flow(input: str, ctx: FlowContext[int]) -> str:
         # Use ctx.send_chunk() for streaming
         ctx.send_chunk(1)
         ctx.send_chunk(2)
@@ -1818,7 +1819,7 @@ async def test_define_async_flow(setup_test: SetupFixture) -> None:
     ai, _, _, *_ = setup_test
 
     @ai.flow()
-    async def my_flow(input: str, ctx: ActionRunContext) -> str:
+    async def my_flow(input: str, ctx: FlowContext[int]) -> str:
         # Use ctx.send_chunk() for streaming
         ctx.send_chunk(1)
         ctx.send_chunk(2)
@@ -1840,8 +1841,8 @@ async def test_define_async_flow(setup_test: SetupFixture) -> None:
 def _define_scoring_evaluator(ai: Genkit, name: str, scores: list[Score]) -> None:
     """Register a per-row evaluator that gives every row the same scores."""
 
-    async def eval_fn(datapoint: BaseDataPoint, options: object | None) -> EvalFnResponse:
-        return EvalFnResponse(test_case_id=datapoint.test_case_id or '', evaluation=list(scores))
+    async def eval_fn(datapoint: BaseDataPoint, options: object | None) -> EvaluatorResponse:
+        return EvaluatorResponse(test_case_id=datapoint.test_case_id or '', evaluation=list(scores))
 
     ai.define_evaluator(name=name, display_name=name, definition='fixed scores', fn=eval_fn)
 
@@ -1857,7 +1858,7 @@ def _two_rows() -> list[BaseDataPoint]:
 async def test_evaluate_returns_one_row_per_datapoint_as_a_list(setup_test: SetupFixture) -> None:
     """ai.evaluate with two rows returns a two-item list whose rows keep their test case ids in order."""
     ai, *_ = setup_test
-    _define_scoring_evaluator(ai, 'my_eval', [Score(score=True, details=Details(reasoning='I think it is true'))])
+    _define_scoring_evaluator(ai, 'my_eval', [Score(score=True, details=ScoreDetails(reasoning='I think it is true'))])
 
     results = await ai.evaluate(evaluator='my_eval', dataset=_two_rows())
 
@@ -1890,14 +1891,14 @@ async def test_evaluate_row_evaluation_is_the_evaluators_score_list(
 
 
 @pytest.mark.asyncio
-async def test_evaluate_row_that_raises_is_a_fail_score_and_next_row_runs(setup_test: SetupFixture) -> None:
-    """A row whose evaluator raises comes back as one FAIL score naming the test case, and the next row is scored."""
+async def test_evaluator_that_raises_reports_score_status_fail_with_error(setup_test: SetupFixture) -> None:
+    """A row whose evaluator raises comes back as one ScoreStatus.FAIL score with the error, and the next row runs."""
     ai, *_ = setup_test
 
-    async def my_eval_fn(datapoint: BaseDataPoint, options: object | None) -> EvalFnResponse:
+    async def my_eval_fn(datapoint: BaseDataPoint, options: object | None) -> EvaluatorResponse:
         if datapoint.test_case_id == 'case1':
             raise RuntimeError('row boom')
-        return EvalFnResponse(test_case_id=datapoint.test_case_id or '', evaluation=[Score(score=True)])
+        return EvaluatorResponse(test_case_id=datapoint.test_case_id or '', evaluation=[Score(score=True)])
 
     ai.define_evaluator(name='my_eval', display_name='my_eval', definition='first row raises', fn=my_eval_fn)
 
@@ -1906,9 +1907,86 @@ async def test_evaluate_row_that_raises_is_a_fail_score_and_next_row_runs(setup_
     assert [row.test_case_id for row in results] == ['case1', 'case2']
     assert len(results[0].evaluation) == 1
     failed = results[0].evaluation[0]
-    assert failed.status == EvalStatusEnum.FAIL
+    assert failed.status == ScoreStatus.FAIL
     assert failed.error is not None and 'case1' in failed.error and 'row boom' in failed.error
+    assert failed.model_dump(by_alias=True, exclude_none=True)['status'] == 'FAIL'
     assert [score.score for score in results[1].evaluation] == [True]
+
+
+@pytest.mark.asyncio
+async def test_evaluate_score_with_score_status_pass_and_score_details_sends_pass_and_reasoning(
+    setup_test: SetupFixture,
+) -> None:
+    """Score(status=ScoreStatus.PASS, details=ScoreDetails(reasoning=...)) comes back as 'PASS' plus that reasoning."""
+    ai, *_ = setup_test
+    score = Score(score=1.0, status=ScoreStatus.PASS, details=ScoreDetails(reasoning='matches the reference'))
+    _define_scoring_evaluator(ai, 'pass_eval', [score])
+
+    results = await ai.evaluate(evaluator='pass_eval', dataset=_one_row())
+
+    returned = results[0].evaluation[0]
+    assert returned.status == ScoreStatus.PASS
+    assert returned.details == ScoreDetails(reasoning='matches the reference')
+    assert results[0].model_dump(by_alias=True, exclude_none=True)['evaluation'] == [
+        {'score': 1.0, 'status': 'PASS', 'details': {'reasoning': 'matches the reference'}},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_evaluate_score_with_score_status_fail_and_unknown_sends_same_strings(setup_test: SetupFixture) -> None:
+    """ScoreStatus.FAIL and ScoreStatus.UNKNOWN on a score come back as the strings 'FAIL' and 'UNKNOWN'."""
+    ai, *_ = setup_test
+    _define_scoring_evaluator(
+        ai,
+        'mixed_eval',
+        [Score(id='a', status=ScoreStatus.FAIL), Score(id='b', status=ScoreStatus.UNKNOWN)],
+    )
+
+    results = await ai.evaluate(evaluator='mixed_eval', dataset=_one_row())
+
+    assert [score.status for score in results[0].evaluation] == [ScoreStatus.FAIL, ScoreStatus.UNKNOWN]
+    assert results[0].model_dump(by_alias=True, exclude_none=True)['evaluation'] == [
+        {'id': 'a', 'status': 'FAIL'},
+        {'id': 'b', 'status': 'UNKNOWN'},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_evaluate_score_details_keeps_extra_keys_next_to_reasoning(setup_test: SetupFixture) -> None:
+    """ScoreDetails(reasoning='r', confidence=0.9) comes back with confidence kept next to reasoning."""
+    ai, *_ = setup_test
+    details = ScoreDetails.model_validate({'reasoning': 'r', 'confidence': 0.9})
+    _define_scoring_evaluator(ai, 'extra_eval', [Score(score=True, details=details)])
+
+    results = await ai.evaluate(evaluator='extra_eval', dataset=_one_row())
+
+    assert results[0].model_dump(by_alias=True, exclude_none=True)['evaluation'] == [
+        {'score': True, 'details': {'reasoning': 'r', 'confidence': 0.9}},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_evaluate_with_base_data_point_dataset_keeps_test_case_id(setup_test: SetupFixture) -> None:
+    """ai.evaluate(dataset=[BaseDataPoint(..., test_case_id='q1')]) hands the evaluator and the result row 'q1'."""
+    ai, *_ = setup_test
+    seen: list[str | None] = []
+
+    async def eval_fn(datapoint: BaseDataPoint, options: object | None) -> EvaluatorResponse:
+        seen.append(datapoint.test_case_id)
+        return EvaluatorResponse(test_case_id=datapoint.test_case_id or '', evaluation=[Score(score=True)])
+
+    ai.define_evaluator(name='id_eval', display_name='id_eval', definition='echo ids', fn=eval_fn)
+
+    results = await ai.evaluate(
+        evaluator='id_eval',
+        dataset=[
+            BaseDataPoint(input='2+2', output='4', test_case_id='q1'),
+            BaseDataPoint(input='3+3', output='6', test_case_id='q2'),
+        ],
+    )
+
+    assert seen == ['q1', 'q2']
+    assert [row.test_case_id for row in results] == ['q1', 'q2']
 
 
 @pytest.mark.asyncio
@@ -1927,7 +2005,9 @@ async def test_evaluate_batch_evaluator_returns_a_list_of_rows(setup_test: Setup
 
 def test_eval_response_single_score_object_on_load_becomes_list() -> None:
     """A saved row whose evaluation is one score object loads as a one-item list."""
-    row = EvalFnResponse.model_validate_json('{"testCaseId": "case1", "evaluation": {"id": "accuracy", "score": 0.9}}')
+    row = EvaluatorResponse.model_validate_json(
+        '{"testCaseId": "case1", "evaluation": {"id": "accuracy", "score": 0.9}}'
+    )
 
     assert row.test_case_id == 'case1'
     assert [score.id for score in row.evaluation] == ['accuracy']
@@ -1937,7 +2017,7 @@ def test_eval_response_single_score_object_on_load_becomes_list() -> None:
 
 def test_eval_response_score_list_on_load_stays_list() -> None:
     """A saved row whose evaluation is already a list loads unchanged."""
-    row = EvalFnResponse.model_validate({
+    row = EvaluatorResponse.model_validate({
         'testCaseId': 'case1',
         'evaluation': [{'id': 'accuracy', 'score': 0.9}, {'id': 'fluency', 'score': 0.8}],
     })
@@ -1953,7 +2033,7 @@ def test_eval_response_score_list_on_load_stays_list() -> None:
 
 def test_eval_response_empty_score_list_on_load_stays_empty() -> None:
     """A saved row whose evaluation is an empty list loads as an empty list."""
-    row = EvalFnResponse.model_validate({'testCaseId': 'case1', 'evaluation': []})
+    row = EvaluatorResponse.model_validate({'testCaseId': 'case1', 'evaluation': []})
 
     assert row.test_case_id == 'case1'
     assert row.evaluation == []
@@ -1963,22 +2043,22 @@ def test_eval_response_empty_score_list_on_load_stays_empty() -> None:
 def test_eval_response_string_evaluation_raises() -> None:
     """A saved row whose evaluation is a string raises ValidationError."""
     with pytest.raises(ValidationError):
-        EvalFnResponse.model_validate({'testCaseId': 'case1', 'evaluation': 'nope'})
+        EvaluatorResponse.model_validate({'testCaseId': 'case1', 'evaluation': 'nope'})
 
 
 def test_eval_response_bare_score_in_code_raises_validation_error() -> None:
-    """Building EvalFnResponse(evaluation=Score(...)) in code raises; wrap it in a list."""
+    """Building EvaluatorResponse(evaluation=Score(...)) in code raises; wrap it in a list."""
     with pytest.raises(ValidationError):
-        EvalFnResponse(test_case_id='case1', evaluation=Score(id='accuracy', score=0.9))  # type: ignore[arg-type]
+        EvaluatorResponse(test_case_id='case1', evaluation=Score(id='accuracy', score=0.9))  # type: ignore[arg-type]
 
 
 def _define_recording_evaluator(ai: Genkit, name: str) -> list[object]:
     """Register a per-row evaluator that records the settings it was handed."""
     seen: list[object] = []
 
-    async def eval_fn(datapoint: BaseDataPoint, options: object | None) -> EvalFnResponse:
+    async def eval_fn(datapoint: BaseDataPoint, options: object | None) -> EvaluatorResponse:
         seen.append(options)
-        return EvalFnResponse(test_case_id=datapoint.test_case_id or '', evaluation=[Score(score=True)])
+        return EvaluatorResponse(test_case_id=datapoint.test_case_id or '', evaluation=[Score(score=True)])
 
     ai.define_evaluator(name=name, display_name=name, definition='records settings', fn=eval_fn)
     return seen
@@ -1988,10 +2068,11 @@ def _define_recording_batch_evaluator(ai: Genkit, name: str) -> list[object]:
     """Register a batch evaluator that records the settings it was handed."""
     seen: list[object] = []
 
-    async def eval_fn(req: EvalRequest) -> list[EvalFnResponse]:
+    async def eval_fn(req: EvaluatorRequest) -> list[EvaluatorResponse]:
         seen.append(req.options)
         return [
-            EvalFnResponse(test_case_id=row.test_case_id or '', evaluation=[Score(score=True)]) for row in req.dataset
+            EvaluatorResponse(test_case_id=row.test_case_id or '', evaluation=[Score(score=True)])
+            for row in req.dataset
         ]
 
     ai.define_batch_evaluator(name=name, display_name=name, definition='records settings', fn=eval_fn)
@@ -2052,15 +2133,9 @@ async def test_evaluate_with_ref_settings_only_passes_ref_settings(setup_test: S
     ai, *_ = setup_test
     seen = _define_recording_evaluator(ai, 'ref_eval')
 
-    await ai.evaluate(evaluator=evaluator_ref('ref_eval', config={'judge': 'j1'}), dataset=_one_row())
+    await ai.evaluate(evaluator=EvaluatorRef(name='ref_eval', config={'judge': 'j1'}), dataset=_one_row())
 
     assert seen == [{'judge': 'j1'}]
-
-
-def test_evaluator_ref_with_positional_config_raises_type_error() -> None:
-    """evaluator_ref(name, {...}) raises TypeError; settings go in config=."""
-    with pytest.raises(TypeError):
-        evaluator_ref('local/x', {'judge': 'j1'})  # type: ignore[misc]
 
 
 def test_evaluator_ref_model_with_config_schema_field_raises_validation_error() -> None:
@@ -2074,7 +2149,7 @@ async def test_evaluate_config_wins_over_ref_settings_per_key(setup_test: SetupF
     """When the ref and config= both set a key, config= wins and other ref keys stay."""
     ai, *_ = setup_test
     seen = _define_recording_evaluator(ai, 'merge_eval')
-    ref = evaluator_ref('merge_eval', config={'judge': 'j1', 'threshold': 0.1})
+    ref = EvaluatorRef(name='merge_eval', config={'judge': 'j1', 'threshold': 0.1})
 
     await ai.evaluate(evaluator=ref, dataset=_one_row(), config={'threshold': 0.9})
 
@@ -2098,10 +2173,10 @@ def test_define_background_model_with_info(setup_test: SetupFixture) -> None:
     """Test that define_background_model correctly serializes info by alias and excludes None."""
     ai, _, _, *_ = setup_test
 
-    async def start_fn(request: ModelRequest, ctx: ActionRunContext) -> Operation:
+    async def start_fn(request: ModelRequest, ctx: ModelContext) -> Operation:
         return Operation(id='123', done=False)
 
-    async def check_fn(op: Operation, _ctx: ActionRunContext) -> Operation:
+    async def check_fn(op: Operation, _ctx: ModelContext) -> Operation:
         return op
 
     action = ai.define_background_model(
@@ -2110,7 +2185,7 @@ def test_define_background_model_with_info(setup_test: SetupFixture) -> None:
         check=check_fn,
         info=ModelInfo(
             label='Background Model',
-            supports=Supports(multiturn=True, system_role=True),
+            supports=ModelSupports(multiturn=True, system_role=True),
         ),
     )
     assert action.start_action.metadata['model'] == {
@@ -2124,23 +2199,24 @@ def test_define_background_model_with_info(setup_test: SetupFixture) -> None:
 
 
 def test_background_model_factory_stashes_class_without_registering(setup_test: SetupFixture) -> None:
-    """background_model() keeps the config class on the start action."""
-    from genkit.model import background_model
+    """BackgroundModel() keeps the config class on the start action."""
+    from genkit.model import BackgroundModel
 
     ai, _, _, *_ = setup_test
 
     class BgConfig(BaseModel):
         duration: int | None = None
 
-    async def start_fn(request: ModelRequest, ctx: ActionRunContext) -> Operation:
+    async def start_fn(request: ModelRequest, ctx: ModelContext) -> Operation:
         return Operation(id='123', done=False)
 
-    async def check_fn(op: Operation, _ctx: ActionRunContext) -> Operation:
+    async def check_fn(op: Operation, _ctx: ModelContext) -> Operation:
         return op
 
-    action = background_model('veo-style', start_fn, check_fn, config_schema=BgConfig)
+    action = BackgroundModel('veo-style', start=start_fn, check=check_fn, config_schema=BgConfig)
+    assert isinstance(action, BackgroundModel)
     assert action.start_action._config_schema is BgConfig
-    registered = ai.registry._entries.get(ActionKind.BACKGROUND_MODEL, {})
+    registered = ai._registry._entries.get(ActionKind.BACKGROUND_MODEL, {})
     assert 'veo-style' not in registered
 
 
@@ -2151,10 +2227,10 @@ async def test_generate_operation_with_model_info_long_running(
     """Verify generate_operation succeeds for a define_background_model."""
     ai, _, _, *_ = setup_test
 
-    async def start(_request: ModelRequest, _ctx: ActionRunContext) -> Operation:
+    async def start(_request: ModelRequest, _ctx: ModelContext) -> Operation:
         return Operation(id='op123', done=False)
 
-    async def check(op: Operation, _ctx: ActionRunContext) -> Operation:
+    async def check(op: Operation, _ctx: ModelContext) -> Operation:
         return op
 
     ai.define_background_model(name='lr_model', start=start, check=check)
@@ -2240,12 +2316,12 @@ async def test_generate_echoes_full_request_when_hook_raises(setup_test: SetupFi
     _define_echo_request_tool(ai)
 
     @ai.middleware(name='raising_mw')
-    class RaisingMiddleware(BaseMiddleware):
+    class RaisingMiddleware(Middleware):
         async def wrap_generate(
             self,
             params: Any,
-            ctx: GenerateMiddlewareContext,
-            next_fn: Callable[[Any, GenerateMiddlewareContext], Awaitable[ModelResponse]],
+            ctx: MiddlewareContext,
+            next_fn: Callable[[Any, MiddlewareContext], Awaitable[ModelResponse]],
         ) -> ModelResponse:
             raise ValueError('hook exploded')
 
@@ -2253,7 +2329,7 @@ async def test_generate_echoes_full_request_when_hook_raises(setup_test: SetupFi
         model='scriptedModel',
         prompt='hi',
         tools=['test_tool'],
-        use=[MiddlewareRef(name='raising_mw')],
+        use=cast(Any, [MiddlewareRef(name='raising_mw')]),
         **_echo_request_kwargs(),
     )
 

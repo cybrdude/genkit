@@ -36,8 +36,9 @@ from typing import Literal, TypeVar
 from urllib.parse import urljoin, urlparse
 
 from .._environment import is_dev_environment
-from .._error import GenkitError, Interrupt
+from .._error import GenkitError, Interrupt, _StreamingCallbackError
 from .._logger import get_logger
+from .._reflection_config import reflection_enabled
 from ._attrs import Attr, State, metadata_key
 from ._instrumentation import (
     Instrumentation,
@@ -278,12 +279,13 @@ class DirectHttpInstrumentation:
                 raise
             except (asyncio.CancelledError, KeyboardInterrupt):
                 raise
-            except Exception as e:
+            except (Exception, _StreamingCallbackError) as e:
+                actual = e.__cause__ if isinstance(e, _StreamingCallbackError) and e.__cause__ is not None else e
                 span.attributes[Attr.STATE] = State.ERROR
-                err_text = e.original_message if isinstance(e, GenkitError) else str(e)
+                err_text = actual.message if isinstance(actual, GenkitError) else str(actual)
                 span.attributes[Attr.ERROR] = err_text
                 span.status_code = 2
-                span.status_message = str(e)
+                span.status_message = str(actual)
                 raise
         finally:
             span.end_time_unix_nano = now_unix_nano()
@@ -354,8 +356,13 @@ def connect_developer_ui_collector(*, url: str) -> None:
 
 
 def maybe_inject_dev_instrumentation() -> None:
-    """``Genkit()`` in dev installs the poster once when a collector URL is set."""
-    if not is_dev_environment():
+    """``Genkit()`` installs the poster once when a collector URL is set.
+
+    Keyed on reflection being on rather than GENKIT_ENV alone, so a non-dev
+    runtime with reflection enabled still posts traces to the server it was
+    given.
+    """
+    if not is_dev_environment() and not reflection_enabled():
         return
     if is_instrumented_by(DevUIInstrumentation):
         return

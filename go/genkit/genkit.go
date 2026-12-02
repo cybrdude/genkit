@@ -40,6 +40,7 @@ import (
 	"github.com/firebase/genkit/go/core/tracing"
 	"github.com/firebase/genkit/go/internal/base"
 	"github.com/firebase/genkit/go/internal/registry"
+	"github.com/firebase/genkit/go/internal/tracingbridge"
 )
 
 // genkitCtxKey is the context key for the Genkit instance.
@@ -49,10 +50,14 @@ var genkitCtxKey = base.NewContextKey[*Genkit]()
 // (commonly in tests), but log handlers must only be installed once.
 var configureLoggingOnce sync.Once
 
-// configureLogging applies GENKIT_LOG_LEVEL to the console handler and, in the
-// dev environment, installs the handler that streams logs to the Dev UI's
-// telemetry server, correlated with the active trace span.
-func configureLogging() {
+// configureLogging applies GENKIT_LOG_LEVEL to the console handler and, when a
+// telemetry server is reachable, wires trace and log export to it (logs are
+// correlated with the active trace span).
+//
+// reflectionOn comes from the first Init's resolved reflection config, so a
+// runtime with GENKIT_REFLECTION_ENABLED=true still exports to whatever
+// telemetry server it is given.
+func configureLogging(reflectionOn bool) {
 	if v := os.Getenv("GENKIT_LOG_LEVEL"); v != "" {
 		var lvl slog.Level
 		if err := lvl.UnmarshalText([]byte(v)); err != nil {
@@ -66,12 +71,15 @@ func configureLogging() {
 			logger.SetLevel(lvl)
 		}
 	}
-	if api.CurrentEnvironment() == api.EnvironmentDev {
+	if api.CurrentEnvironment() == api.EnvironmentDev || reflectionOn {
 		logger.AddHandler(tracing.LogExportHandler())
 		// The CLI normally provides the telemetry server URL in the
 		// environment; when it arrives later via the reflection API instead,
-		// configureTelemetry enables export at that point.
-		tracing.EnableLogExport(os.Getenv("GENKIT_TELEMETRY_SERVER"))
+		// configureTelemetry enables export at that point. Read once here,
+		// not per span.
+		url := os.Getenv("GENKIT_TELEMETRY_SERVER")
+		tracingbridge.SetDevTelemetryServer(url)
+		tracing.EnableLogExport(url)
 	}
 }
 
@@ -101,6 +109,10 @@ type genkitOptions struct {
 	PromptFS     fs.FS        // Embedded filesystem containing prompts (alternative to PromptDir).
 	Plugins      []api.Plugin // Plugin to initialize automatically.
 	Experimental bool         // Whether the experimental genkit/exp surface is allowed to be used.
+	// ReflectionPort is the exact reflection API port; nil means unset (probe
+	// from 3100) and 0 lets the OS pick. A pointer so that 0 is not mistaken
+	// for unset. See [WithReflectionPort].
+	ReflectionPort *int
 }
 
 type GenkitOption interface {
@@ -143,6 +155,13 @@ func (o *genkitOptions) apply(gOpts *genkitOptions) error {
 		gOpts.Experimental = true
 	}
 
+	if o.ReflectionPort != nil {
+		if gOpts.ReflectionPort != nil {
+			return errors.New("cannot set reflection port more than once (WithReflectionPort)")
+		}
+		gOpts.ReflectionPort = o.ReflectionPort
+	}
+
 	return nil
 }
 
@@ -154,9 +173,13 @@ func WithPlugins(plugins ...api.Plugin) GenkitOption {
 }
 
 // WithDefaultModel sets the default model name to use for generation tasks
-// when no specific model is provided in the request options. The name should
-// correspond to a model registered either by a plugin or via [DefineModel].
-// This option can only be applied once.
+// when no specific model is provided in the request options, typically
+// formatted as "<provider>/<model-id>" (for example,
+// "googleai/gemini-flash-latest").
+//
+// The name may refer to a model registered via [DefineModelAction] or one
+// resolved on demand by a dynamic plugin via its provider prefix. This option
+// can only be applied once.
 func WithDefaultModel(model string) GenkitOption {
 	return &genkitOptions{DefaultModel: model}
 }
@@ -218,6 +241,18 @@ func WithExperimental() GenkitOption {
 	return &genkitOptions{Experimental: true}
 }
 
+// WithReflectionPort sets the exact port for the Reflection API server; [Init]
+// panics if it cannot be bound. Port 0 lets the OS pick, as with
+// [net.Listen]. Without this option the server probes upward from 3100.
+//
+// The GENKIT_REFLECTION_PORT environment variable overrides this. The option
+// does not start the server by itself: the server runs under GENKIT_ENV=dev
+// or with GENKIT_REFLECTION_ENABLED=true.
+// This option can only be applied once.
+func WithReflectionPort(port int) GenkitOption {
+	return &genkitOptions{ReflectionPort: &port}
+}
+
 // Init creates and initializes a new [Genkit] instance with the provided options.
 // It sets up the registry, initializes plugins ([WithPlugins]), loads prompts
 // ([WithPromptDir]), and configures other settings like the default model
@@ -276,7 +311,6 @@ func WithExperimental() GenkitOption {
 func Init(ctx context.Context, opts ...GenkitOption) *Genkit {
 	ctx, _ = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 
-	configureLoggingOnce.Do(configureLogging)
 	start := time.Now()
 
 	gOpts := &genkitOptions{}
@@ -285,6 +319,15 @@ func Init(ctx context.Context, opts ...GenkitOption) *Genkit {
 			panic(fmt.Errorf("genkit.Init: error applying options: %w", err))
 		}
 	}
+
+	// The reflection API runs under GENKIT_ENV=dev, or in any environment with
+	// GENKIT_REFLECTION_ENABLED=true. An invalid setting fails Init rather than
+	// silently falling back. Resolved once here and shared with logging setup.
+	reflectCfg, err := resolveReflectionConfig(os.Getenv, gOpts.ReflectionPort)
+	if err != nil {
+		panic(fmt.Errorf("genkit.Init: %w", err))
+	}
+	configureLoggingOnce.Do(func() { configureLogging(reflectCfg.enabled()) })
 
 	r := registry.New()
 	g := &Genkit{reg: r}
@@ -329,7 +372,7 @@ func Init(ctx context.Context, opts ...GenkitOption) *Genkit {
 	r.RegisterValue(api.PromptDirKey, gOpts.PromptDir)
 	r.RegisterValue(api.ExperimentalKey, gOpts.Experimental)
 
-	if api.CurrentEnvironment() == api.EnvironmentDev {
+	if reflectCfg.enabled() {
 		errCh := make(chan error, 1)
 		serverStartCh := make(chan struct{})
 		// startupErrCh carries the startup outcome to the select below. The
@@ -339,13 +382,16 @@ func Init(ctx context.Context, opts ...GenkitOption) *Genkit {
 		// signal that will not come.
 		startupErrCh := make(chan error, 1)
 
-		if v2URL := os.Getenv("GENKIT_REFLECTION_V2_SERVER"); v2URL != "" {
+		if reflectCfg.mode == reflectionV2 {
 			// V2: connect to the CLI's WebSocket server.
-			go startReflectionServerV2(ctx, g, reflectionServerV2Options{URL: v2URL}, errCh, serverStartCh)
+			go startReflectionServerV2(ctx, g, reflectionServerV2Options{
+				URL:    reflectCfg.v2URL,
+				Secret: reflectCfg.secret,
+			}, errCh, serverStartCh)
 		} else {
 			// V1: start an HTTP reflection server. Startup errors arrive on
 			// errCh; success closes serverStartCh.
-			go startReflectionServer(ctx, g, errCh, serverStartCh)
+			go startReflectionServer(ctx, g, reflectCfg, errCh, serverStartCh)
 		}
 
 		go func() {
@@ -461,8 +507,13 @@ func ListValues(g *Genkit) map[string]any {
 	return g.reg.ListValues()
 }
 
-// DefineFlow defines a non-streaming flow, registers it as a [core.Action] of type Flow,
-// and returns a [core.Flow] runner.
+// DefineFlow defines a non-streaming flow, registers it by name as a
+// [core.Action] of type Flow on g (making it discoverable by the Genkit CLI,
+// Developer UI, and Reflection API), and returns a [core.Flow] runner for
+// invoking the flow directly from Go via [core.Flow.Run]. When a flow is only
+// invoked externally via the Genkit CLI or HTTP server, the returned value can
+// be ignored.
+//
 // The provided function `fn` takes an input of type `In` and returns an output of type `Out`.
 // Flows are the primary mechanism for orchestrating multi-step AI tasks in Genkit.
 // Each run of a flow is traced, and steps within the flow can be traced using [Run].
@@ -489,8 +540,11 @@ func DefineFlow[In, Out any](g *Genkit, name string, fn core.Func[In, Out]) *cor
 	return f
 }
 
-// DefineStreamingFlow defines a streaming flow, registers it as a [core.Action] of type Flow,
-// and returns a [core.Flow] runner capable of streaming.
+// DefineStreamingFlow defines a streaming flow, registers it by name as a
+// [core.Action] of type Flow on g (making it discoverable by the Genkit CLI,
+// Developer UI, and Reflection API), and returns a [core.Flow] runner capable
+// of streaming. When a flow is only invoked externally via the Genkit CLI or
+// HTTP server, the returned value can be ignored.
 //
 // The provided function `fn` takes an input of type `In`. It can optionally stream
 // intermediate results of type `Stream` by invoking the provided callback function.
@@ -635,13 +689,22 @@ func ListFlows(g *Genkit) []api.Action {
 
 // ListTools returns a slice of all [ai.Tool] instances that are registered
 // with the Genkit instance `g`. This is useful for introspection and for
-// exposing tools to external systems like MCP servers.
+// exposing tools to external systems like MCP servers. Each tool appears once,
+// sorted by name.
 func ListTools(g *Genkit) []ai.Tool {
-	acts := g.reg.ListActions()
 	tools := []ai.Tool{}
-	for _, action := range acts {
-		tool := LookupTool(g, action.Desc().Name)
-		if tool != nil {
+	seen := map[string]bool{}
+	for _, desc := range listActions(g) {
+		// A non-multipart tool is registered under both the "tool.v2" and the
+		// legacy "tool" key, so the same name comes up twice.
+		if desc.Type != api.ActionTypeToolV2 && desc.Type != api.ActionTypeTool {
+			continue
+		}
+		if seen[desc.Name] {
+			continue
+		}
+		seen[desc.Name] = true
+		if tool := LookupTool(g, desc.Name); tool != nil {
 			tools = append(tools, tool)
 		}
 	}
@@ -734,11 +797,12 @@ func DefineBackgroundModel(g *Genkit, name string, opts *ai.BackgroundModelOptio
 	return m
 }
 
-// LookupModel retrieves a registered [ai.Model] by its provider and name.
-// It returns the model instance if found, or `nil` if no model with the
-// given identifier is registered (e.g., via [DefineModel] or a plugin).
-// It will try to resolve the model dynamically by matching the provider name;
-// this does not necessarily mean the model is valid.
+// LookupModel retrieves a registered [ai.Model] by its "<provider>/<model-id>"
+// name (for example, "googleai/gemini-flash-latest"). It returns the model
+// instance if found, or `nil` if no model with the given identifier is
+// registered (e.g., via [DefineModelAction] or a plugin). It will try to
+// resolve the model dynamically by matching the provider prefix; this does not
+// necessarily mean the model ID is valid.
 func LookupModel(g *Genkit, name string) ai.Model {
 	return ai.LookupModel(g.reg, name)
 }
@@ -1238,7 +1302,8 @@ func DefinePrompt(g *Genkit, name string, opts ...ai.PromptOption) ai.Prompt {
 // LookupPrompt retrieves a registered [ai.Prompt] by its name.
 // Prompts can be registered via [DefinePrompt] or loaded automatically from
 // `.prompt` files in the directory specified by [WithPromptDir] or [LoadPromptDir].
-// It returns the prompt instance if found, or `nil` otherwise.
+// It returns the prompt instance if found, or `nil` otherwise. See
+// [ai.LookupPrompt] for how prompts loaded from subdirectories are found.
 func LookupPrompt(g *Genkit, name string) ai.Prompt {
 	return ai.LookupPrompt(g.reg, name)
 }
@@ -1940,7 +2005,8 @@ func Evaluate(ctx context.Context, g *Genkit, opts ...ai.EvaluatorOption) (*ai.E
 // it logs a debug message (if using the default) or panics (if specified).
 // The `namespace` acts as a prefix to the prompt name (e.g., namespace "myApp" and
 // file "greeting.prompt" results in prompt name "myApp/greeting"). Use an empty
-// string for no namespace.
+// string for no namespace. A file in a subdirectory is named after its path:
+// "support/greeting.prompt" results in "myApp/support/greeting".
 //
 // This function is often called implicitly by [Init] using the directory specified
 // by [WithPromptDir], but can be called explicitly to load prompts from other
@@ -1987,7 +2053,8 @@ func loadPromptDirOS(r api.Registry, dir, namespace string) {
 // prompts are located (e.g., "prompts" if using `//go:embed prompts/*`).
 // The `namespace` acts as a prefix to the prompt name (e.g., namespace "myApp" and
 // file "greeting.prompt" results in prompt name "myApp/greeting"). Use an empty
-// string for no namespace.
+// string for no namespace. A file in a subdirectory is named after its path:
+// "support/greeting.prompt" results in "myApp/support/greeting".
 //
 // This function provides an alternative to [LoadPromptDir] for loading prompts
 // from embedded filesystems, enabling self-contained binaries without external

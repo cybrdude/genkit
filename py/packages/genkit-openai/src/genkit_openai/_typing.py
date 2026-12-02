@@ -30,13 +30,12 @@ See Also:
     - Prompt Caching Guide: https://platform.openai.com/docs/guides/prompt-caching
 """
 
-from typing import Any, ClassVar, Literal
+from typing import Any, Literal
 
-from pydantic import ConfigDict, Field
-from pydantic.alias_generators import to_camel
+from pydantic import Field
 
-from genkit._core._compat import StrEnum
 from genkit.model import ModelConfig
+from genkit.plugin_api import StrEnum
 
 
 class ReasoningEffort(StrEnum):
@@ -129,15 +128,6 @@ class OpenAIConfig(ModelConfig):
         top_p: Nucleus sampling probability (0.0 to 1.0).
             See: https://platform.openai.com/docs/api-reference/chat/create#chat-create-top_p
 
-        max_tokens: Maximum tokens to generate (deprecated, use max_completion_tokens).
-            See: https://platform.openai.com/docs/api-reference/chat/create#chat-create-max_tokens
-
-        max_completion_tokens: Upper bound for tokens including reasoning tokens.
-            See: https://platform.openai.com/docs/api-reference/chat/create#chat-create-max_completion_tokens
-
-        stop: Up to 4 sequences where the API will stop generating.
-            See: https://platform.openai.com/docs/api-reference/chat/create#chat-create-stop
-
         stream: Whether to stream the response.
             See: https://platform.openai.com/docs/api-reference/chat/create#chat-create-stream
 
@@ -162,10 +152,9 @@ class OpenAIConfig(ModelConfig):
         seed: Random seed for deterministic sampling (beta).
             See: https://platform.openai.com/docs/api-reference/chat/create#chat-create-seed
 
-        user: End-user identifier (deprecated, use safety_identifier).
-            See: https://platform.openai.com/docs/api-reference/chat/create#chat-create-user
-
         safety_identifier: Stable identifier for detecting policy violations.
+            OpenAI's ``user`` field is not declared; send it with
+            ``extra={'user': ...}`` for a server that reads it.
             See: https://platform.openai.com/docs/api-reference/chat/create#chat-create-safety_identifier
 
         prompt_cache_key: Identifier for caching optimization.
@@ -209,37 +198,41 @@ class OpenAIConfig(ModelConfig):
 
         web_search_options: Web search tool configuration.
             See: https://platform.openai.com/docs/api-reference/chat/create#chat-create-web_search_options
+
+        max_output_tokens: Genkit's cross-model reply cap (``maxOutputTokens``
+            in the Dev UI). Sent as ``max_tokens``, or ``max_completion_tokens``
+            on reasoning models and when ``reasoning_effort`` is set.
+
+        stop_sequences: Genkit's cross-model stop strings. Sent as ``stop``.
+
+        extra: Request body fields this class doesn't declare, such as a
+            field a newer API version or an OpenAI-compatible server added.
+            Sent as the OpenAI SDK's ``extra_body``, which replaces a
+            top-level field of the same name, so ``extra={'temperature': 0.9}``
+            wins over ``temperature`` (and ``extra={'max_tokens': 256}`` or
+            ``extra={'max_completion_tokens': 256}`` overrides the reply-cap
+            field). Nothing inside it is checked except request-envelope keys.
+
+    Any undeclared top-level key (including ``max_tokens``,
+    ``max_completion_tokens``, and ``stop``) raises, so a typo like
+    ``temprature`` fails by name instead of reaching OpenAI.
     """
 
     # Dev UI and reflection send camelCase. frequencyPenalty binds and goes
-    # out as frequency_penalty. maxOutputTokens binds on the schema; it is
-    # not a create() kwarg (use max_tokens / maxTokens for a token cap).
-    # populate_by_name keeps the snake_case Python fields working too.
-    model_config: ClassVar[ConfigDict] = ConfigDict(
-        alias_generator=to_camel,
-        extra='allow',
-        populate_by_name=True,
-    )
+    # out as frequency_penalty; maxOutputTokens goes out as the token cap.
+    # Both spellings and extra='forbid' come from GenkitConfig; a create()
+    # param this class doesn't declare goes in ``extra`` and is sent as
+    # ``extra_body``.
 
     # Core generation parameters
     # https://platform.openai.com/docs/api-reference/chat/create#chat-create-model
     model: str | None = None
 
+    # temperature and top_p come from ModelConfig; OpenAI's ranges are
+    # applied without re-declaring them.
     # https://platform.openai.com/docs/api-reference/chat/create#chat-create-temperature
-    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
-
     # https://platform.openai.com/docs/api-reference/chat/create#chat-create-top_p
-    top_p: float | None = Field(default=None, ge=0.0, le=1.0)
-
-    # https://platform.openai.com/docs/api-reference/chat/create#chat-create-max_tokens
-    # Deprecated: use max_completion_tokens instead
-    max_tokens: int | None = None
-
-    # https://platform.openai.com/docs/api-reference/chat/create#chat-create-max_completion_tokens
-    max_completion_tokens: int | None = None
-
-    # https://platform.openai.com/docs/api-reference/chat/create#chat-create-stop
-    stop: str | list[str] | None = None
+    common_field_bounds = {'temperature': (0.0, 2.0), 'top_p': (0.0, 1.0)}
 
     # https://platform.openai.com/docs/api-reference/chat/create#chat-create-stream
     stream: bool | None = None
@@ -267,11 +260,6 @@ class OpenAIConfig(ModelConfig):
     # Determinism (beta feature)
     # https://platform.openai.com/docs/api-reference/chat/create#chat-create-seed
     seed: int | None = None
-
-    # User identification
-    # https://platform.openai.com/docs/api-reference/chat/create#chat-create-user
-    # Deprecated: use safety_identifier and prompt_cache_key instead
-    user: str | None = None
 
     # https://platform.openai.com/docs/api-reference/chat/create#chat-create-safety_identifier
     safety_identifier: str | None = None

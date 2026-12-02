@@ -67,6 +67,7 @@ type RunnerProtectedMethods = {
   fromAnthropicContentBlockChunk: (
     event: MessageStreamEvent
   ) => Part | undefined;
+  fromAnthropicContentBlock: (contentBlock: any) => Part;
   fromAnthropicStopReason: (reason: Message['stop_reason']) => any;
   fromAnthropicResponse: (message: Message) => GenerateResponseData;
 };
@@ -221,6 +222,26 @@ describe('toAnthropicMessageContent', () => {
       },
       cache_control: undefined,
     });
+  });
+
+  it('should send back empty reasoning that has a signature', () => {
+    const result = testRunner.toAnthropicMessageContent({
+      reasoning: '',
+      metadata: { thoughtSignature: 'sig_empty' },
+    });
+
+    assert.deepStrictEqual(result, {
+      type: 'thinking',
+      thinking: '',
+      signature: 'sig_empty',
+    });
+  });
+
+  it('should throw a signature error for empty reasoning without a signature', () => {
+    assert.throws(
+      () => testRunner.toAnthropicMessageContent({ reasoning: '' }),
+      /thinking parts require a signature/
+    );
   });
 });
 
@@ -638,6 +659,42 @@ describe('toAnthropicMessages', () => {
       },
     },
   ];
+
+  it('should round-trip an empty thinking block from a response', () => {
+    const thinkingPart = testRunner.fromAnthropicContentBlock({
+      type: 'thinking',
+      thinking: '',
+      signature: 'sig_empty',
+    });
+
+    const { messages } = testRunner.toAnthropicMessages([
+      { role: 'user', content: [{ text: 'What is the weather?' }] },
+      {
+        role: 'model',
+        content: [
+          thinkingPart,
+          {
+            toolRequest: {
+              ref: 'toolu_1',
+              name: 'getWeather',
+              input: { city: 'Paris' },
+            },
+          },
+        ],
+      },
+    ]);
+
+    assert.deepStrictEqual(messages[1].content, [
+      { type: 'thinking', thinking: '', signature: 'sig_empty' },
+      {
+        type: 'tool_use',
+        id: 'toolu_1',
+        name: 'getWeather',
+        input: { city: 'Paris' },
+        cache_control: undefined,
+      },
+    ]);
+  });
 
   for (const test of testCases) {
     it(test.should, () => {
@@ -1104,8 +1161,8 @@ describe('toAnthropicRequestBody', () => {
       },
     },
     {
-      should: '(claude-sonnet-4-5) handles request with text messages',
-      modelName: 'claude-sonnet-4-5',
+      should: '(claude-sonnet-5-5) handles request with text messages',
+      modelName: 'claude-sonnet-5-5',
       genkitRequest: {
         messages: [
           { role: 'user', content: [{ text: 'Tell a joke about dogs.' }] },
@@ -1132,7 +1189,7 @@ describe('toAnthropicRequestBody', () => {
             role: 'user',
           },
         ],
-        model: 'claude-sonnet-4-5',
+        model: 'claude-sonnet-5-5',
         metadata: {
           user_id: 'exampleUser123',
         },
@@ -1159,16 +1216,79 @@ describe('toAnthropicRequestBody', () => {
     assert.strictEqual(result.model, 'fake-model');
   });
 
-  it('should throw if output format is not text', () => {
-    assert.throws(
-      () =>
-        testRunner.toAnthropicRequestBody('claude-haiku-4-5', {
-          messages: [],
-          tools: [],
-          output: { format: 'media' },
-        } as GenerateRequest<typeof AnthropicConfigSchema>),
-      /Only text output format is supported for Claude models currently/
+  it('should not send output_config for a non-json output format', () => {
+    const body = testRunner.toAnthropicRequestBody('claude-haiku-4-5', {
+      messages: [],
+      output: {
+        format: 'array',
+        constrained: true,
+        schema: { type: 'array', items: { type: 'string' } },
+      },
+    } as GenerateRequest<typeof AnthropicConfigSchema>);
+
+    assert.strictEqual(body.output_config, undefined);
+  });
+
+  it('should send output_config.format for constrained JSON output', () => {
+    const request = {
+      messages: [],
+      config: {
+        output_config: {
+          effort: 'low',
+          format: { type: 'json_schema', schema: { type: 'object' } },
+        },
+      },
+      output: {
+        format: 'json',
+        constrained: true,
+        schema: {
+          $schema: 'http://json-schema.org/draft-07/schema#',
+          type: 'object',
+          properties: {
+            name: { type: 'string' },
+            address: {
+              type: 'object',
+              properties: { city: { type: 'string' } },
+            },
+          },
+        },
+      },
+    } as GenerateRequest<typeof AnthropicConfigSchema>;
+
+    const body = testRunner.toAnthropicRequestBody('claude-haiku-4-5', request);
+
+    assert.deepStrictEqual(body.output_config, {
+      effort: 'low',
+      format: {
+        type: 'json_schema',
+        schema: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' },
+            address: {
+              type: 'object',
+              properties: { city: { type: 'string' } },
+              additionalProperties: false,
+            },
+          },
+          additionalProperties: false,
+        },
+      },
+    });
+    assert.strictEqual(
+      request.output?.schema?.$schema,
+      'http://json-schema.org/draft-07/schema#'
     );
+  });
+
+  it('should pass user output_config through unchanged without constrained output', () => {
+    const body = testRunner.toAnthropicRequestBody('claude-haiku-4-5', {
+      messages: [],
+      config: { output_config: { effort: 'high' } },
+      output: { format: 'text' },
+    } as GenerateRequest<typeof AnthropicConfigSchema>);
+
+    assert.deepStrictEqual(body.output_config, { effort: 'high' });
   });
 
   it('should apply system prompt caching when enabled', () => {
@@ -1287,6 +1407,27 @@ describe('toAnthropicStreamingRequestBody', () => {
     assert.strictEqual(output.stream, true);
     assert.strictEqual(output.model, 'claude-haiku-4-5');
     assert.strictEqual(output.max_tokens, 4096);
+  });
+
+  it('should send output_config.format for constrained JSON output', () => {
+    const output = testRunner.toAnthropicStreamingRequestBody(
+      'claude-haiku-4-5',
+      {
+        messages: [{ role: 'user', content: [{ text: 'Hello' }] }],
+        output: {
+          format: 'json',
+          constrained: true,
+          schema: { type: 'object', properties: { name: { type: 'string' } } },
+        },
+      } as GenerateRequest<typeof AnthropicConfigSchema>
+    );
+
+    assert.strictEqual(output.stream, true);
+    assert.strictEqual(output.output_config?.format?.type, 'json_schema');
+    assert.strictEqual(
+      output.output_config?.format?.schema.additionalProperties,
+      false
+    );
   });
 
   it('should support system prompt caching in streaming mode', () => {

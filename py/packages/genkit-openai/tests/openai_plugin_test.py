@@ -25,20 +25,19 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
-from genkit_openai._models import OpenAIModelHandler
 from genkit_openai._models._audio import SUPPORTED_STT_MODELS, SUPPORTED_TTS_MODELS
+from genkit_openai._models._handler import OpenAIModelHandler
 from genkit_openai._models._image import SUPPORTED_IMAGE_MODELS
-from genkit_openai._models._model_info import SUPPORTED_OPENAI_MODELS
-from genkit_openai._openai_plugin import OpenAI, openai_model
-from openai import APIStatusError, APITimeoutError
+from genkit_openai._models._model_info import SUPPORTED_OPENAI_MODELS, KnownGpt
+from genkit_openai._openai_plugin import OpenAI
+from openai import APIConnectionError, APIStatusError, APITimeoutError
 from openai.types import Model
 from openai.types.chat import ChatCompletion
 
 from genkit import Document, Genkit, GenkitError, Message, ModelResponse, Part, Role
-from genkit._ai._formats import built_in_formats
 from genkit.embedder import EmbedRequest, EmbedResponse
-from genkit.model import Supports
-from genkit.plugin_api import ActionKind, ActionMetadata, loop_local_client
+from genkit.model import ConstrainedSupport, ModelSupports
+from genkit.plugin_api import Action, ActionKind, loop_local_client
 
 
 @pytest.mark.asyncio
@@ -94,6 +93,7 @@ GPT_6_ASTRA_SUPPORTS = {
     'tools': False,
     'systemRole': True,
     'output': ['json', 'text'],
+    'constrained': 'all',
 }
 
 
@@ -102,17 +102,36 @@ def test_gpt_6_astra_catalog_entry() -> None:
     info = SUPPORTED_OPENAI_MODELS['gpt-6-astra']
 
     assert info.label == 'OpenAI - gpt-6-astra'
-    assert info.supports == Supports(
+    assert info.supports == ModelSupports(
         multiturn=True,
         media=True,
         tools=False,
         system_role=True,
         output=['json', 'text'],
+        constrained=ConstrainedSupport.ALL,
     )
 
 
-# Image and audio models list 'media' in addition to the built-in formats.
-KNOWN_OUTPUTS = {f.name for f in built_in_formats} | {'media'}
+@pytest.mark.parametrize(
+    ('model', 'constrained'),
+    [
+        ('gpt-4o', ConstrainedSupport.ALL),
+        ('gpt-4.1', ConstrainedSupport.ALL),
+        ('o3-mini', ConstrainedSupport.ALL),
+        ('gpt-5', ConstrainedSupport.ALL),
+        ('gpt-4-turbo', None),
+        ('gpt-4', None),
+        ('gpt-3.5-turbo', None),
+        ('gpt-5-chat-latest', None),
+    ],
+)
+def test_catalog_declares_native_json_only_where_json_schema_works(
+    model: KnownGpt, constrained: ConstrainedSupport | None
+) -> None:
+    """Models with response_format json_schema skip the prompt's schema text; json_object-only models keep it."""
+    supports = SUPPORTED_OPENAI_MODELS[model].supports
+    assert supports is not None
+    assert supports.constrained == constrained
 
 
 @pytest.mark.parametrize(
@@ -122,9 +141,11 @@ KNOWN_OUTPUTS = {f.name for f in built_in_formats} | {'media'}
 )
 def test_catalog_output_names_are_known_formats(catalog: dict[str, Any]) -> None:
     """supports.output lists Genkit output formats, not OpenAI request options like json_mode."""
+    ai = Genkit()
     for name, info in catalog.items():
         outputs = info.supports.output if info.supports else None
-        unknown = set(outputs or []) - KNOWN_OUTPUTS
+        # Image and audio models list 'media' in addition to the formats Genkit registers.
+        unknown = {o for o in outputs or [] if o != 'media' and ai.lookup_value(kind='format', name=o) is None}
         assert not unknown, f'{name}: {sorted(unknown)}'
 
 
@@ -182,7 +203,7 @@ async def test_openai_plugin_list_actions() -> None:
 
     plugin._runtime_client = lambda: mock_client
 
-    actions: list[ActionMetadata] = await plugin.list_actions()
+    actions: list[Action] = await plugin.list_actions()
     mock_client.models.list.assert_called_once()
     _ = await plugin.list_actions()
     # list_actions is cached after the first API fetch.
@@ -200,9 +221,11 @@ async def test_openai_plugin_list_actions() -> None:
 
     chat = next(a for a in actions if a.name == 'openai/gpt-4')
     assert chat.metadata is not None
-    chat_props = chat.metadata['model']['customOptions']['properties']
+    chat_model = cast(dict[str, Any], chat.metadata['model'])
+    chat_props = chat_model['customOptions']['properties']
     assert 'frequencyPenalty' in chat_props
-    assert 'maxTokens' in chat_props
+    assert 'maxOutputTokens' in chat_props
+    assert 'maxTokens' not in chat_props
 
     image = next(a for a in actions if a.name == 'openai/gpt-image-1')
     assert image.metadata is not None
@@ -212,7 +235,8 @@ async def test_openai_plugin_list_actions() -> None:
 
     embed = next(a for a in actions if a.name == 'openai/text-embedding-ada-002')
     assert embed.metadata is not None
-    embed_options = embed.metadata.get('embedder', {}).get('customOptions')
+    embed_meta = cast(dict[str, Any], embed.metadata.get('embedder', {}))
+    embed_options = embed_meta.get('customOptions')
     assert embed_options is None or 'frequencyPenalty' not in (embed_options.get('properties') or {})
 
 
@@ -220,7 +244,7 @@ async def test_openai_plugin_list_actions() -> None:
 async def test_openai_runtime_clients_are_loop_local() -> None:
     """Runtime OpenAI clients are cached per event loop."""
     plugin = OpenAI(api_key='test-key')
-    plugin._runtime_client = loop_local_client(lambda: object())
+    plugin._runtime_client = loop_local_client(lambda: cast(Any, object()))
 
     first = plugin._runtime_client()
     second = plugin._runtime_client()
@@ -261,11 +285,6 @@ async def test_openai_plugin_resolve_action_not_found(kind: ActionKind, name: st
     # Should still return an action even for unknown models
     assert action is not None
     assert action.name == f'openai/{name}'
-
-
-def test_openai_model_function() -> None:
-    """Test openai_model function."""
-    assert openai_model('gpt-4') == 'openai/gpt-4'
 
 
 _ERROR_MESSAGE = 'OpenAI request failed'
@@ -311,7 +330,7 @@ def _embedding_client(embedding: list[float] | None = None) -> MagicMock:
 async def _run_embedder(client: MagicMock, options: dict[str, Any] | None = None) -> EmbedResponse:
     """Run the embedder action function against a stub client."""
     action = _plugin_with(client)._create_embedder_action('text-embedding-3-small')
-    return await action._fn(EmbedRequest(input=[Document.from_text('hello')], options=options))
+    return await action._fn(EmbedRequest(input=[Document.from_text('hello')], options=options or {}))
 
 
 @pytest.mark.asyncio
@@ -361,8 +380,8 @@ async def test_embedder_forwards_float_encoding_format() -> None:
 
 
 @pytest.mark.asyncio
-async def test_embedder_carries_retry_after_metadata() -> None:
-    """A rate-limited embed reports RESOURCE_EXHAUSTED with the parsed delay."""
+async def test_429_retry_after_header_sets_retry_delay() -> None:
+    """A 429 with a Retry-After header is RESOURCE_EXHAUSTED and tells retry how long to wait."""
     api_error = _status_error(429, retry_after='2.5')
 
     with pytest.raises(GenkitError) as exc_info:
@@ -370,7 +389,7 @@ async def test_embedder_carries_retry_after_metadata() -> None:
 
     assert exc_info.value.status == 'RESOURCE_EXHAUSTED'
     assert exc_info.value.__cause__ is api_error
-    assert exc_info.value.response_metadata == {'retry_after_ms': 2500.0}
+    assert exc_info.value.retry_after_ms == 2500.0
 
 
 @pytest.mark.asyncio
@@ -404,16 +423,33 @@ async def test_embedder_forwards_zero_dimensions() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ('error', 'expected_status'),
+    [
+        (APITimeoutError(request=_http_request()), 'DEADLINE_EXCEEDED'),
+        (APIConnectionError(request=_http_request()), 'UNAVAILABLE'),
+    ],
+    ids=['timeout', 'connection-error'],
+)
+async def test_embedder_maps_network_errors(error: Exception, expected_status: str) -> None:
+    """An embed that times out or cannot connect gets the same status as a model call."""
+    with pytest.raises(GenkitError) as exc_info:
+        await _run_embedder(_embedder_client(error))
+
+    assert exc_info.value.status == expected_status
+    assert exc_info.value.__cause__ is error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     'error',
     [
-        APITimeoutError(request=_http_request()),
         ValueError('No embedding data received'),
         RuntimeError('unexpected failure'),
     ],
-    ids=['timeout', 'sdk-value-error', 'runtime-error'],
+    ids=['sdk-value-error', 'runtime-error'],
 )
 async def test_embedder_propagates_unclassified_errors(error: Exception) -> None:
-    """An error without a failing HTTP status escapes the embedder unchanged.
+    """An error that is not from the OpenAI SDK escapes the embedder unchanged.
 
     A ValueError from the SDK is a provider-side failure, not caller input,
     so it must not be reported as INVALID_ARGUMENT."""
@@ -460,15 +496,15 @@ async def test_list_actions_error_is_not_cached() -> None:
 
 
 @pytest.mark.asyncio
-async def test_list_actions_propagates_unclassified_errors() -> None:
-    """An error without a failing HTTP status escapes list_actions unchanged."""
+async def test_list_actions_timeout_is_deadline_exceeded() -> None:
+    """A model listing that times out is DEADLINE_EXCEEDED."""
     error = APITimeoutError(request=_http_request())
 
-    with pytest.raises(APITimeoutError) as exc_info:
+    with pytest.raises(GenkitError) as exc_info:
         await _plugin_with(_list_client(error)).list_actions()
 
-    assert exc_info.value is error
-    assert not isinstance(exc_info.value, GenkitError)
+    assert exc_info.value.status == 'DEADLINE_EXCEEDED'
+    assert exc_info.value.__cause__ is error
 
 
 def _json_completion(content: str = '{"a": 1}') -> ChatCompletion:

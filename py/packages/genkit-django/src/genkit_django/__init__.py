@@ -36,7 +36,7 @@ Example:
     @ai.flow()
     async def chat(prompt: str) -> str:
         res = await ai.generate(
-            model=GoogleAI.gemini_model('gemini-flash-latest'),
+            model=GoogleAI.gemini('gemini-flash-latest'),
             prompt=f'Answer concisely: {prompt}',
         )
         return res.text
@@ -80,16 +80,6 @@ See Also:
     - Genkit documentation: https://genkit.dev/
 """
 
-from .handler import genkit_django_handler
+from ._handler import genkit_django_handler
 
-
-def package_name() -> str:
-    """Get the package name for the Django plugin.
-
-    Returns:
-        The fully qualified package name as a string.
-    """
-    return 'genkit_django'
-
-
-__all__ = ['package_name', genkit_django_handler.__name__]
+__all__ = ['genkit_django_handler']

@@ -31,7 +31,7 @@ Example:
 
     # 2. Generate content using GPT-5.2
     res = await ai.generate(
-        model=OpenAI.gpt_model('gpt-5.2'),
+        model=OpenAI.gpt('gpt-5.2'),
         prompt='Suggest 2 catchy names for an AI newsletter.',
     )
 
@@ -48,7 +48,7 @@ See Also:
     - OpenAI documentation: https://platform.openai.com/docs/
 """
 
-from ._openai_plugin import OpenAI, openai_model
+from ._openai_plugin import OpenAI
 from ._typing import OpenAIConfig
 
-__all__ = ['OpenAI', 'OpenAIConfig', 'openai_model']
+__all__ = ['OpenAI', 'OpenAIConfig']

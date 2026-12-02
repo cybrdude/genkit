@@ -23,6 +23,7 @@ import httpx
 
 from genkit._core._constants import GENKIT_VERSION
 from genkit._core._environment import is_dev_environment
+from genkit._core._reflection_config import reflection_enabled
 
 GENKIT_OTEL_ENABLE_LOGS = 'GENKIT_OTEL_ENABLE_LOGS'
 GENKIT_TELEMETRY_SERVER = 'GENKIT_TELEMETRY_SERVER'
@@ -30,6 +31,7 @@ GENKIT_TELEMETRY_SERVER = 'GENKIT_TELEMETRY_SERVER'
 LOG_ENDPOINT = '/api/otlp'
 LOG_HEADERS = {'Content-Type': 'application/json', 'Accept': 'application/json'}
 SCOPE_NAME = 'genkit-py'
+LOG_EXPORT_THREAD_NAME = 'genkit-log-export'
 
 QUEUE_SIZE = 1024
 BATCH_SIZE = 64
@@ -97,9 +99,16 @@ def log_export_is_enabled() -> bool:
 
 
 def enable_log_export(*, url: str) -> None:
-    """Start (or retarget) log export. No-op when opted out, empty, or not dev."""
+    """Start (or retarget) log export.
+
+    No-op when opted out, given no URL, or when nothing is watching. Keyed on
+    reflection being on rather than GENKIT_ENV alone, so a non-dev runtime with
+    reflection enabled still streams logs to the server it was given.
+    """
     global _exporter
-    if not url or logs_opted_out() or not is_dev_environment():
+    if not url or logs_opted_out():
+        return
+    if not is_dev_environment() and not reflection_enabled():
         return
     try:
         resolved = resolve_telemetry_server_url(
@@ -286,7 +295,7 @@ class LogServerExporter:
         self.warned_unreachable = False
         self.last_result_ok = True
         self.queue: Queue[dict[str, object] | None] = Queue(maxsize=QUEUE_SIZE)
-        self.worker = threading.Thread(target=self.run_worker, name='genkit-log-export', daemon=True)
+        self.worker = threading.Thread(target=self.run_worker, name=LOG_EXPORT_THREAD_NAME, daemon=True)
         self.worker.start()
 
     def set_url(self, *, url: str) -> None:

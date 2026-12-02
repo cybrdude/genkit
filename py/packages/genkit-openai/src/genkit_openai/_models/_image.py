@@ -22,39 +22,68 @@ supporting models like DALL-E 3 and GPT-Image-1.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
-from openai import APIError, AsyncOpenAI
+from genkit_openai._models._utils import (
+    OPENAI_CALL_ERRORS,
+    _extract_text,
+    extract_config_dict,
+    pop_extra_body,
+    reject_version,
+    reraise_openai_error,
+)
+from openai import AsyncOpenAI
 from openai.types.images_response import ImagesResponse
+from pydantic import Field
 
-from genkit import ActionRunContext, FinishReason, Message, ModelResponse, Part, Role
-from genkit.model import ModelInfo, ModelRequest, Supports
-from genkit_openai._models._utils import _extract_text, extract_config_dict, reraise_openai_error
+from genkit import FinishReason, Message, ModelResponse, Part, Role
+from genkit.model import ModelContext, ModelInfo, ModelRequest, ModelSupports
+from genkit.plugin_api import GenkitConfig
 
-# GPT Image 1 has a different configuration surface from DALL-E models.
-_GPT_IMAGE_1_CONFIG_SCHEMA: dict[str, Any] = {
-    'type': 'object',
-    'properties': {
-        'size': {
-            'type': 'string',
-            'enum': ['1024x1024', '1536x1024', '1024x1536', 'auto'],
-        },
-        'style': {'type': 'string', 'enum': ['vivid', 'natural']},
-        'user': {'type': 'string'},
-        'n': {'type': 'integer', 'minimum': 1, 'maximum': 10, 'default': 1},
-        'quality': {'type': 'string', 'enum': ['low', 'medium', 'high']},
-        'background': {'type': 'string', 'enum': ['transparent', 'opaque', 'auto']},
-        'moderation': {'type': 'string', 'enum': ['low', 'auto']},
-        'output_compression': {'type': 'integer', 'minimum': 1, 'maximum': 100},
-        'output_format': {'type': 'string', 'enum': ['png', 'jpeg', 'web']},
-    },
-}
+_IMAGE_EXTRA_DESCRIPTION = (
+    'Images API fields this class does not declare, in API wire names, sent as the request body. '
+    'prompt and model are built by Genkit and rejected here. Not checked; do not put API keys here.'
+)
+
+
+# The image configs extend GenkitConfig, not ModelConfig: the Images API has
+# no temperature, token cap, top_k/top_p, stop strings, or version pin, so
+# those keys raise instead of being accepted and dropped.
+class OpenAIDalleConfig(GenkitConfig):
+    """Settings the DALL-E image endpoint reads from config."""
+
+    size: str | None = None
+    quality: Literal['standard', 'hd'] | None = None
+    style: Literal['vivid', 'natural'] | None = None
+    n: int | None = None
+    user: str | None = None
+    response_format: str | None = None
+    extra: dict[str, Any] | None = Field(default=None, description=_IMAGE_EXTRA_DESCRIPTION)
+
+
+class OpenAIGptImageConfig(GenkitConfig):
+    """Settings the GPT Image endpoint reads from config."""
+
+    size: Literal['1024x1024', '1536x1024', '1024x1536', 'auto'] | None = None
+    style: Literal['vivid', 'natural'] | None = None
+    user: str | None = None
+    n: int | None = Field(default=None, ge=1, le=10)
+    quality: Literal['low', 'medium', 'high'] | None = Field(
+        default=None,
+        json_schema_extra={'enum': ['low', 'medium', 'high']},
+    )
+    background: Literal['transparent', 'opaque', 'auto'] | None = None
+    moderation: Literal['low', 'auto'] | None = None
+    output_compression: int | None = Field(default=None, ge=1, le=100)
+    output_format: Literal['png', 'jpeg', 'webp'] | None = None
+    extra: dict[str, Any] | None = Field(default=None, description=_IMAGE_EXTRA_DESCRIPTION)
+
 
 # Supported image generation models with their metadata.
 SUPPORTED_IMAGE_MODELS: dict[str, ModelInfo] = {
     'dall-e-3': ModelInfo(
         label='OpenAI - DALL-E 3',
-        supports=Supports(
+        supports=ModelSupports(
             media=False,
             output=['media'],
             multiturn=False,
@@ -64,8 +93,7 @@ SUPPORTED_IMAGE_MODELS: dict[str, ModelInfo] = {
     ),
     'gpt-image-1': ModelInfo(
         label='OpenAI - GPT Image 1',
-        config_schema=_GPT_IMAGE_1_CONFIG_SCHEMA,
-        supports=Supports(
+        supports=ModelSupports(
             media=False,
             output=['media'],
             multiturn=False,
@@ -98,27 +126,26 @@ def _to_image_generate_params(
     """
     prompt = _extract_prompt_text(request)
     config = extract_config_dict(request)
+    extra_body = pop_extra_body(config, managed=('prompt', 'model'), label='openai image')
+    reject_version(config, label='openai image')
 
     # Start with required params.
-    effective_model = config.pop('version', None) or model_name
     params: dict[str, Any] = {
-        'model': effective_model,
+        'model': model_name,
         'prompt': prompt,
     }
 
     # GPT Image 1 rejects the response_format parameter; its API always
     # returns base64 image data. DALL-E models retain the existing default.
-    if 'gpt-image' not in effective_model.lower():
+    if 'gpt-image' not in model_name.lower():
         params['response_format'] = config.pop('response_format', 'b64_json')
     else:
         config.pop('response_format', None)
 
-    # Strip standard GenAI config keys that don't apply to image generation.
-    for key in ('temperature', 'max_output_tokens', 'stop_sequences', 'top_k', 'top_p'):
-        config.pop(key, None)
-
     # Pass remaining config through (size, quality, style, n, etc.).
     params.update(config)
+    if extra_body:
+        params['extra_body'] = extra_body
 
     # Remove None values.
     return {k: v for k, v in params.items() if v is not None}
@@ -180,7 +207,7 @@ class OpenAIImageModel:
         """The name of the image model."""
         return self._model_name
 
-    async def generate(self, request: ModelRequest, ctx: ActionRunContext) -> ModelResponse:
+    async def generate(self, request: ModelRequest, ctx: ModelContext) -> ModelResponse:
         """Generate images from the request.
 
         Args:
@@ -194,5 +221,5 @@ class OpenAIImageModel:
             params = _to_image_generate_params(self._model_name, request)
             result = await self._client.images.generate(**params)
             return _to_generate_response(result)
-        except (APIError, ValueError) as e:
+        except OPENAI_CALL_ERRORS as e:
             reraise_openai_error(e)

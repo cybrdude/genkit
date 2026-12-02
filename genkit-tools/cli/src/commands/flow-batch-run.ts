@@ -22,8 +22,9 @@ import { readFile, writeFile } from 'fs/promises';
 import {
   EXPERIMENTAL_AUTH_OPTION_HELP,
   runWithManager,
-} from '../utils/manager-utils';
-import { parseJson } from '../utils/option-parsers';
+} from '../utils/manager-utils.js';
+import { parseJson } from '../utils/option-parsers.js';
+import { writeStderr, writeStdout } from '../utils/output.js';
 
 interface FlowBatchRunOptions {
   /** --experimental-auth. */
@@ -35,6 +36,7 @@ interface FlowBatchRunOptions {
 
 /** Command to run flows with batch input. */
 export const flowBatchRun = new Command('flow:batch-run')
+  .allowExcessArguments(true)
   .alias('flow:batchRun')
   .usage('[options] <flowName> <inputFileName> [-- <command...>]')
   .description(
@@ -107,14 +109,14 @@ export const flowBatchRun = new Command('flow:batch-run')
               : undefined,
           });
 
-          logger.info(clc.green('Result:'));
+          writeStderr(clc.green('Result:'));
           const resultOutput =
             typeof response.result === 'string'
               ? response.result
               : JSON.stringify(response.result, undefined, '  ');
-          logger.info(resultOutput);
+          writeStdout(resultOutput);
           if (response.telemetry?.traceId) {
-            logger.info(
+            writeStderr(
               `${clc.cyan('Trace ID:')} ${response.telemetry.traceId}`
             );
           }

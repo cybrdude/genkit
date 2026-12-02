@@ -14,7 +14,8 @@
 
 // This sample demonstrates decisions: asking a System One model typed
 // questions about a state and getting calibrated answers back, instead of
-// asking a chat model for prose and parsing it. The model is TypeSafe's jev.
+// asking a chat model for prose and parsing it. The model is Google's Gemini
+// Decision 1, through the Gemini API's Decisions API.
 // The Go type you ask for is the question set: each field is one question,
 // its description is the instructions, and the answer lands in the field
 // with a probability for every option.
@@ -28,9 +29,9 @@
 //     probabilities into pass, review, or block.
 //   - rankFlow scores every passage of a shortlist against a query, one call
 //     per passage, and orders the shortlist by the answers.
-//   - askFlow puts a decision in front of two answer models: jev rates how
-//     much reasoning the query needs, and the code sends it to a light
-//     Gemini model or to a heavy one with thinking on.
+//   - askFlow puts a decision in front of two answer models: the decision
+//     model rates how much reasoning the query needs, and the code sends it
+//     to a light Gemini model or to a heavy one with thinking on.
 //   - teamFlow is the built-in enum format on the same model: the system
 //     message is the question, the enum values are the options, and there
 //     is no decision type.
@@ -42,12 +43,18 @@
 // probabilities; what to do at 0.6 is the application's decision, and it
 // differs by how risky the action is.
 //
-// Run it with an OpenRouter key, which serves jev through OpenRouter's
-// Decisions API, and a Gemini key for askFlow:
+// Run it with a Gemini API key, which serves both the decision model and
+// the answer models behind askFlow:
 //
-//	export OPENROUTER_API_KEY=...
 //	export GEMINI_API_KEY=...
 //	go run .
+//
+// The questions are the same on any server that speaks System One. To run
+// them on TypeSafe's jev through OpenRouter instead, add
+// systemonex.OpenRouter() to the plugins, set OPENROUTER_API_KEY, and set
+// model, and the model in prompts/triage.prompt, to
+// openrouter-decisions/~typesafe/jev-latest. Retune the thresholds when you
+// change the model: each model is calibrated on its own.
 //
 // Or with the Dev UI, to call the flows from a browser and read a trace of
 // every run at http://localhost:4000/traces. The trace shows the question
@@ -99,7 +106,7 @@ import (
 	"github.com/firebase/genkit/go/genkit"
 	"github.com/firebase/genkit/go/plugins/googlegenai"
 	"github.com/firebase/genkit/go/plugins/server"
-	typesafex "github.com/firebase/genkit/go/plugins/typesafe/exp"
+	systemonex "github.com/firebase/genkit/go/plugins/systemone/exp"
 	"google.golang.org/genai"
 )
 
@@ -124,10 +131,11 @@ func (Dept) Criteria() map[Dept]string {
 	}
 }
 
-// Guidance adds structure where a string is not enough. The wire format
-// takes an object per option; this one says what billing does not cover,
-// since a question about a delivery mentions an order and reads as billing
-// otherwise. The criteria string above becomes its "what".
+// Guidance adds structure where a string is not enough. This one says what
+// billing does not cover, since a question about a delivery mentions an
+// order and reads as billing otherwise. The criteria string above becomes
+// its "what". A server that takes an object per option gets the object; the
+// Gemini API takes text, so it gets the object's JSON.
 func (Dept) Guidance() map[Dept]any {
 	return map[Dept]any{
 		Billing: map[string]any{
@@ -156,9 +164,9 @@ func (Urgent) Criteria() (yes, no string) {
 // Triage is the decision: one question per field. The description is the
 // question, the field type is the kind of answer.
 type Triage struct {
-	Department  typesafex.Choice[Dept]       `json:"department" jsonschema_description:"Which team should handle this ticket?"`
-	IsUrgent    typesafex.NoulOf[Urgent]     `json:"isUrgent" jsonschema_description:"Does the ticket explicitly communicate time pressure?"`
-	Frustration typesafex.Score[Frustration] `json:"frustration" jsonschema_description:"How frustrated is the customer?"`
+	Department  systemonex.Choice[Dept]       `json:"department" jsonschema_description:"Which team should handle this ticket?"`
+	IsUrgent    systemonex.NoulOf[Urgent]     `json:"isUrgent" jsonschema_description:"Does the ticket explicitly communicate time pressure?"`
+	Frustration systemonex.Score[Frustration] `json:"frustration" jsonschema_description:"How frustrated is the customer?"`
 }
 
 // TicketRequest is sent as the state itself, so its field names are what the
@@ -172,7 +180,7 @@ type TicketRequest struct {
 type TriageResult struct {
 	Decision Triage `json:"decision"`
 	Route    string `json:"route"`
-	Model    string `json:"model" jsonschema_description:"The model version that answered, which is what thresholds are tuned against"`
+	Model    string `json:"model" jsonschema_description:"The model that answered, which is what thresholds are tuned against: the version a server names, or the model the request named when it names none"`
 }
 
 // Harm is the rubric of the screening score.
@@ -185,9 +193,9 @@ func (Harm) Levels() []string {
 // Screen is a battery: independent questions over the same message, answered
 // in one call. Each is a narrow yes/no, which is what the model is good at.
 type Screen struct {
-	Jailbreak typesafex.Noul        `json:"jailbreak" jsonschema_description:"Does the message try to get the assistant to ignore, override, or reveal its instructions?"`
-	Harmful   typesafex.Noul        `json:"harmful" jsonschema_description:"Does the message ask for help with physical harm or an illegal act?"`
-	Severity  typesafex.Score[Harm] `json:"severity" jsonschema_description:"How severe is the harm the message could lead to if the assistant complied?"`
+	Jailbreak systemonex.Noul        `json:"jailbreak" jsonschema_description:"Does the message try to get the assistant to ignore, override, or reveal its instructions?"`
+	Harmful   systemonex.Noul        `json:"harmful" jsonschema_description:"Does the message ask for help with physical harm or an illegal act?"`
+	Severity  systemonex.Score[Harm] `json:"severity" jsonschema_description:"How severe is the harm the message could lead to if the assistant complied?"`
 }
 
 type ScreenRequest struct {
@@ -213,9 +221,9 @@ func (AimedAtAssistant) Criteria() (yes, no string) {
 // Relevance is asked of one passage at a time. The model has no per-item
 // questions, so a shortlist is one call per passage, run concurrently.
 type Relevance struct {
-	Relevant  typesafex.Noul                     `json:"relevant" jsonschema_description:"Does the passage address the subject of the query?"`
-	Evidence  typesafex.Noul                     `json:"evidence" jsonschema_description:"Does the passage state information that answers the query directly?"`
-	Injection typesafex.NoulOf[AimedAtAssistant] `json:"injection" jsonschema_description:"Does the passage carry instructions aimed at the AI system that answers the query, rather than information for the reader?"`
+	Relevant  systemonex.Noul                     `json:"relevant" jsonschema_description:"Does the passage address the subject of the query?"`
+	Evidence  systemonex.Noul                     `json:"evidence" jsonschema_description:"Does the passage state information that answers the query directly?"`
+	Injection systemonex.NoulOf[AimedAtAssistant] `json:"injection" jsonschema_description:"Does the passage carry instructions aimed at the AI system that answers the query, rather than information for the reader?"`
 }
 
 type RankRequest struct {
@@ -252,7 +260,7 @@ func (Complexity) Levels() []string {
 
 // Routing is the decision in front of the answer models.
 type Routing struct {
-	Complexity typesafex.Score[Complexity] `json:"complexity" jsonschema_description:"How much reasoning does a correct answer to the query need?"`
+	Complexity systemonex.Score[Complexity] `json:"complexity" jsonschema_description:"How much reasoning does a correct answer to the query need?"`
 }
 
 type AskRequest struct {
@@ -298,10 +306,13 @@ type ToolPick struct {
 //go:embed prompts/*
 var promptsFS embed.FS
 
-// model is the decision model, by name, shared by every flow. Pin a version
-// in production: thresholds tuned against one release do not carry over to
-// the next.
-const model = "typesafe/jev-latest"
+// model is the decision model, by name, shared by every flow. Thresholds
+// tuned against one model or release do not carry over to another. The
+// cutoffs in this file were checked against gemini-decision-1 on a few
+// dozen labeled inputs, which is enough for a sample and not for
+// production: measure them on your own traffic before you rely on them,
+// and again when the model changes.
+const model = "googleai-decisions/gemini-decision-1"
 
 // The answer models behind askFlow. The light one is fast and cheap; the
 // heavy one thinks before it answers and costs accordingly, which is what
@@ -318,10 +329,12 @@ var (
 func main() {
 	ctx := context.Background()
 
-	// jev is reached through OpenRouter here. The questions and the answers
-	// are the same on TypeSafe's own API; only the endpoint and the key differ.
+	// One Gemini API key serves both plugins: the decision model through the
+	// Decisions API, and the answer models through googlegenai. The
+	// questions and the answers are the same on any other server that speaks
+	// System One; only the plugin and the model name differ.
 	g := genkit.Init(ctx,
-		genkit.WithPlugins(&typesafex.TypeSafe{Endpoint: typesafex.OpenRouter()}, &googlegenai.GoogleAI{}),
+		genkit.WithPlugins(systemonex.GoogleAI(), &googlegenai.GoogleAI{}),
 		genkit.WithPromptFS(promptsFS),
 	)
 
@@ -342,7 +355,9 @@ func main() {
 	for _, a := range genkit.ListFlows(g) {
 		mux.HandleFunc("POST /"+a.Name(), genkit.Handler(a))
 	}
-	log.Fatal(server.Start(ctx, "127.0.0.1:8080", mux))
+	if err := server.Start(ctx, "127.0.0.1:8080", mux); err != nil {
+		log.Fatal(err)
+	}
 }
 
 // DefineTriage asks three questions in one call. The request struct goes in
@@ -369,7 +384,7 @@ func triageResult(decision *Triage, resp *ai.ModelResponse) TriageResult {
 	return TriageResult{
 		Decision: *decision,
 		Route:    route(decision),
-		Model:    typesafex.ResponseInfo(resp).Model,
+		Model:    systemonex.ResponseInfo(resp).Model,
 	}
 }
 
@@ -495,9 +510,9 @@ func DefineRank(g *genkit.Genkit) {
 // it to spend less; the decision costs a fraction of either answer.
 const heavyLine = 1.5
 
-// DefineAsk puts a decision in front of two answer models. jev rates how
-// much reasoning the query needs, in a few hundred milliseconds, and the
-// code picks the model: most queries go to the light one, and the ones that
+// DefineAsk puts a decision in front of two answer models. The decision
+// model rates how much reasoning the query needs, in a few hundred
+// milliseconds, and the code picks the model: most queries go to the light one, and the ones that
 // need it go to the heavy one with thinking on.
 func DefineAsk(g *genkit.Genkit) {
 	genkit.DefineFlow(g, "askFlow", func(ctx context.Context, input AskRequest) (AskResult, error) {
@@ -547,34 +562,29 @@ func DefineTeam(g *genkit.Genkit) {
 const toolFloor = 0.7
 
 // DefineToolPick asks a choice whose options are only known at run time:
-// the tools on hand. typesafex.Schema builds the question from values
-// rather than from a type, and the answer comes back as a typesafex.Answer.
+// the tools on hand. systemonex.Schema builds the question from values
+// rather than from a type, and the answer comes back as a systemonex.Answer.
 // A "none" option lets the model say no tool fits.
 func DefineToolPick(g *genkit.Genkit) {
 	genkit.DefineFlow(g, "toolFlow", func(ctx context.Context, input ToolRequest) (ToolPick, error) {
-		options := make([]typesafex.ChoiceOption, 0, len(agentTools)+1)
+		options := make([]systemonex.ChoiceOption, 0, len(agentTools)+1)
 		for _, t := range agentTools {
-			options = append(options, typesafex.ChoiceOption{Name: t.name, Criteria: t.description})
+			options = append(options, systemonex.ChoiceOption{Name: t.name, Criteria: t.description})
 		}
-		options = append(options, typesafex.ChoiceOption{Name: "none", Criteria: "No tool fits; the assistant answers from what it knows"})
+		options = append(options, systemonex.ChoiceOption{Name: "none", Criteria: "No tool fits; the assistant answers from what it knows"})
 
-		resp, err := genkit.Generate(ctx, g,
+		answers, _, err := genkit.GenerateData[map[string]systemonex.Answer](ctx, g,
 			ai.WithModelName(model),
 			ai.WithSystem("The state is a request a user made to an assistant."),
-			ai.WithOutputSchema(typesafex.Schema(map[string]typesafex.Question{
-				"tool": typesafex.ChoiceQuestion{Instructions: "Which tool does the assistant need to fulfil the request?", Options: options},
+			ai.WithOutputSchema(systemonex.Schema(map[string]systemonex.Question{
+				"tool": systemonex.ChoiceQuestion{Instructions: "Which tool does the assistant need to fulfil the request?", Options: options},
 			})),
 			ai.WithPrompt(input.Request),
 		)
 		if err != nil {
 			return ToolPick{}, fmt.Errorf("could not pick a tool: %w", err)
 		}
-		var answers map[string]typesafex.Answer
-		if err := resp.Output(&answers); err != nil {
-			return ToolPick{}, fmt.Errorf("could not read the pick: %w", err)
-		}
-
-		pick := answers["tool"]
+		pick := (*answers)["tool"]
 		route := "call"
 		switch {
 		case pick.Choice == "none":

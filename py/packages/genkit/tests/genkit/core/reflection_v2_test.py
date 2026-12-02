@@ -44,9 +44,10 @@ import pytest_asyncio
 from pydantic import BaseModel, Field
 from websockets.asyncio.server import serve
 
-from genkit import Genkit
+from genkit import Genkit, Interrupt
 from genkit._core._action import Action, ActionKind, ActionRunContext, BidiAction
-from genkit._core._middleware import BaseMiddleware
+from genkit._core._error import StatusCodes
+from genkit._core._middleware import Middleware
 from genkit._core._model import AgentInit, AgentInput, ModelConfig
 from genkit._core._reflection import ActionRunner
 from genkit._core._reflection_v2 import (
@@ -56,7 +57,8 @@ from genkit._core._reflection_v2 import (
 )
 from genkit._core._registry import Registry
 from genkit._core._typing import ReflectionRunActionParams
-from genkit.model import model_ref
+from genkit.model import ModelRef
+from genkit.plugin_api import Plugin
 
 
 @pytest.fixture(autouse=True)
@@ -148,7 +150,7 @@ async def _run_client_lifecycle(
 
 
 async def _stop_client(client: ReflectionServerV2, task: asyncio.Task[None]) -> None:
-    client.stop()
+    await client.stop()
     task.cancel()
     try:
         await task
@@ -225,12 +227,47 @@ async def test_reflection_server_v2_list_actions(fake_manager: FakeReflectionMan
                 'actionType': 'custom',
                 'inputSchema': {'type': 'integer'},
                 'outputSchema': {'type': 'integer'},
-                'metadata': {
-                    'inputSchema': {'type': 'integer'},
-                    'outputSchema': {'type': 'integer'},
-                },
             }
         }
+    finally:
+        await _stop_client(client, task)
+
+
+class ListingPlugin(Plugin):
+    """Lists one model row with a request and response schema."""
+
+    name = 'acme'
+
+    async def init(self) -> list[Action]:
+        return []
+
+    async def resolve(self, action_type: ActionKind, name: str) -> Action | None:
+        return None
+
+    async def list_actions(self) -> list[Action]:
+        async def fn() -> None:
+            pass
+
+        action = Action(kind=ActionKind.MODEL, name='acme/m', fn=fn)
+        action.input_schema = {'type': 'object', 'properties': {'prompt': {'type': 'string'}}}
+        action.output_schema = {'type': 'object', 'properties': {'text': {'type': 'string'}}}
+        return [action]
+
+
+@pytest.mark.asyncio
+async def test_reflection_v2_list_actions_uses_input_schema(fake_manager: FakeReflectionManager) -> None:
+    """A plugin row's input_schema and output_schema reach listActions as inputSchema and outputSchema."""
+    ai = Genkit(plugins=[ListingPlugin()])
+
+    client, task = await _run_client_lifecycle(ai._registry, fake_manager)
+    try:
+        await ack_register(fake_manager)
+        await fake_manager.write_rpc({'jsonrpc': '2.0', 'method': 'listActions', 'id': '1'})
+        resp = await fake_manager.read_rpc()
+        assert resp.get('id') == '1'
+        listed = resp['result']['actions']['/model/acme/m']
+        assert listed['inputSchema'] == {'type': 'object', 'properties': {'prompt': {'type': 'string'}}}
+        assert listed['outputSchema'] == {'type': 'object', 'properties': {'text': {'type': 'string'}}}
     finally:
         await _stop_client(client, task)
 
@@ -301,7 +338,7 @@ async def test_reflection_server_v2_list_values_model_ref_is_name(
     registry.register_value(
         'defaultModel',
         'defaultModel',
-        model_ref('echo-model', config_schema=ModelConfig),
+        ModelRef(name='echo-model', config_schema=ModelConfig),
     )
 
     client, task = await _run_client_lifecycle(registry, fake_manager)
@@ -332,16 +369,16 @@ async def test_reflection_server_v2_list_values_serializes_middleware_as_object(
     Without explicit serialization the response would fall through to
     ``json.dumps(default=str)`` and the dev-ui would receive the string
     ``"name='concise_reply_mw' description=None ..."`` instead of the
-    ``GenerateMiddleware`` wire shape.
+    ``MiddlewareMetadata`` wire shape.
     """
 
     ai = Genkit()
 
     @ai.middleware(name='concise_reply_mw')
-    class _NoOpMiddleware(BaseMiddleware):
+    class _NoOpMiddleware(Middleware):
         pass
 
-    client, task = await _run_client_lifecycle(ai.registry, fake_manager)
+    client, task = await _run_client_lifecycle(ai._registry, fake_manager)
     try:
         await ack_register(fake_manager)
         await fake_manager.write_rpc({
@@ -371,7 +408,7 @@ async def test_reflection_server_v2_list_values_serializes_middleware_as_object(
 async def test_reflection_server_v2_list_values_includes_derived_config_schema(
     fake_manager: FakeReflectionManager,
 ) -> None:
-    """Middleware registered via ``GenerateMiddleware(cls=...)`` exposes a derived configSchema.
+    """Middleware registered via ``MiddlewareMetadata(cls=...)`` exposes a derived configSchema.
 
     The Dev UI uses this schema to render a config form for each registered
     middleware.
@@ -385,10 +422,10 @@ async def test_reflection_server_v2_list_values_includes_derived_config_schema(
         isolate_config: bool = False
 
     @ai.middleware(name='fallback', description='Falls back to alternative models on failure')
-    class _Fallback(BaseMiddleware[_FallbackConfig]):
+    class _Fallback(Middleware[_FallbackConfig]):
         pass
 
-    client, task = await _run_client_lifecycle(ai.registry, fake_manager)
+    client, task = await _run_client_lifecycle(ai._registry, fake_manager)
     try:
         await ack_register(fake_manager)
         await fake_manager.write_rpc({
@@ -405,7 +442,7 @@ async def test_reflection_server_v2_list_values_includes_derived_config_schema(
         config_schema = entry['configSchema']
         assert config_schema['type'] == 'object'
         # Author-defined fields show up; framework-injected ones (registry,
-        # custom_context / on_chunk) must not leak into the form.
+        # context / on_chunk) must not leak into the form.
         props = config_schema['properties']
         assert set(props.keys()) == {'models', 'statuses', 'isolate_config'}
         assert props['models']['type'] == 'array'
@@ -427,10 +464,10 @@ async def test_reflection_server_v2_list_values_empty_config_schema_for_no_op(
     ai = Genkit()
 
     @ai.middleware(name='no_op')
-    class _NoOp(BaseMiddleware):
+    class _NoOp(Middleware):
         pass
 
-    client, task = await _run_client_lifecycle(ai.registry, fake_manager)
+    client, task = await _run_client_lifecycle(ai._registry, fake_manager)
     try:
         await ack_register(fake_manager)
         await fake_manager.write_rpc({
@@ -504,6 +541,48 @@ async def test_reflection_server_v2_run_action(fake_manager: FakeReflectionManag
         telemetry = result.get('telemetry')
         assert isinstance(telemetry, dict)
         assert telemetry.get('traceId')
+    finally:
+        await _stop_client(client, task)
+
+
+@pytest.mark.asyncio
+async def test_reflection_server_v2_run_tool_that_interrupts_replies_with_error(
+    fake_manager: FakeReflectionManager,
+) -> None:
+    """Running an interrupting tool from the Dev UI gets an error reply, not silence.
+
+    The tool keeps its raw Interrupt (a BaseException), so runAction has to
+    catch it by name or the request never gets a response.
+    """
+    ai = Genkit()
+
+    @ai.tool()
+    async def refund_order(order_id: str) -> str:
+        """Refund an order; needs approval."""
+        raise Interrupt({'reason': 'needs approval', 'order_id': order_id})
+
+    client, task = await _run_client_lifecycle(ai._registry, fake_manager)
+    try:
+        await ack_register(fake_manager)
+        await fake_manager.write_rpc({
+            'jsonrpc': '2.0',
+            'method': 'runAction',
+            'params': {'key': '/tool.v2/refund_order', 'input': 'A-17'},
+            'id': 'r1',
+        })
+        resp: dict[str, Any] | None = None
+        while resp is None:
+            msg = await asyncio.wait_for(fake_manager.read_rpc(), timeout=2.0)
+            if msg.get('method') == 'runActionState':
+                continue
+            resp = msg
+        assert resp.get('id') == 'r1'
+        assert resp.get('result') is None
+        err = resp.get('error')
+        assert isinstance(err, dict)
+        assert err.get('data', {}).get('code') == StatusCodes.INTERNAL.value
+        # Same wording as every other boundary, not Interrupt's empty str().
+        assert str(err.get('message')).startswith('Interrupt raised outside a tool')
     finally:
         await _stop_client(client, task)
 
@@ -714,7 +793,9 @@ async def test_reflection_server_v2_bidi_action_cleans_up_active_actions(
 
 
 @pytest.mark.asyncio
-async def test_reflection_server_v2_run_action_not_found(fake_manager: FakeReflectionManager) -> None:
+@pytest.mark.parametrize('key', ['/custom/does-not-exist', '/retriever/x', '/tool/x', '/bogus/x'])
+async def test_reflection_server_v2_run_action_not_found(fake_manager: FakeReflectionManager, key: str) -> None:
+    """runAction for a key naming no runnable action, even one that doesn't parse, gets the not-found error."""
     registry = Registry()
     client, task = await _run_client_lifecycle(registry, fake_manager)
     try:
@@ -722,7 +803,7 @@ async def test_reflection_server_v2_run_action_not_found(fake_manager: FakeRefle
         await fake_manager.write_rpc({
             'jsonrpc': '2.0',
             'method': 'runAction',
-            'params': {'key': '/custom/does-not-exist', 'input': None},
+            'params': {'key': key, 'input': None},
             'id': '5',
         })
         resp = await fake_manager.read_rpc()
@@ -908,6 +989,32 @@ async def test_empty_trace_id_is_not_registered_for_cancel() -> None:
 
 
 @pytest.mark.asyncio
+async def test_reflection_v1_run_tool_that_interrupts_writes_error_payload() -> None:
+    """The HTTP reflection runner reports an interrupting tool as an error, not an empty body."""
+    ai = Genkit()
+
+    @ai.tool()
+    async def refund_order(order_id: str) -> str:
+        """Refund an order; needs approval."""
+        raise Interrupt({'reason': 'needs approval', 'order_id': order_id})
+
+    runner = ActionRunner(
+        action=refund_order,
+        payload={'input': 'A-17'},
+        stream=False,
+        active_actions={},
+    )
+    await runner.execute()
+
+    body = runner.queue.get_nowait()
+    assert body is not None
+    error = json.loads(body)['error']
+    assert error['code'] == StatusCodes.INTERNAL.value
+    assert error['message'].startswith('Interrupt raised outside a tool')
+    assert runner.queue.get_nowait() is None
+
+
+@pytest.mark.asyncio
 async def test_empty_trace_id_does_not_notify_run_action_state() -> None:
     """An empty tid is not a run the Developer UI can display or cancel."""
     notified: list[tuple[str, str]] = []
@@ -946,7 +1053,7 @@ async def test_reflection_server_v2_run_action_context_reaches_flow_and_subflow(
     async def order_dish(dish: str, ctx: ActionRunContext) -> dict[str, Any]:
         return {'flow': dict(ctx.context), 'subflow': await allergy_check(dish)}
 
-    client, task = await _run_client_lifecycle(ai.registry, fake_manager)
+    client, task = await _run_client_lifecycle(ai._registry, fake_manager)
     try:
         await ack_register(fake_manager)
         await fake_manager.write_rpc({
@@ -977,7 +1084,7 @@ async def test_reflection_server_v2_run_action_rejects_non_object_context(
         calls += 1
         return dish
 
-    client, task = await _run_client_lifecycle(ai.registry, fake_manager)
+    client, task = await _run_client_lifecycle(ai._registry, fake_manager)
     try:
         await ack_register(fake_manager)
         await fake_manager.write_rpc({
