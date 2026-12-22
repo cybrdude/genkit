@@ -63,6 +63,21 @@ function redactUrl(url: string): string {
   }
 }
 
+/** Replaces a media URL, as given or as normalized, with its redacted form. */
+function redactUrlIn(text: string, url: string): string {
+  const spellings = [url];
+  try {
+    spellings.push(new URL(url).href);
+  } catch {
+    // Not parseable: the spelling as given is all there is.
+  }
+  let redacted = text;
+  for (const spelling of spellings) {
+    redacted = redacted.split(spelling).join(redactUrl(url));
+  }
+  return redacted;
+}
+
 async function readBytesWithLimit(
   response: Response,
   url: string,
@@ -182,9 +197,20 @@ export const downloadRequestMedia: GenerateMiddleware<
                   }
                 }
 
-                const response = await fetch(part.media.url, {
-                  signal: ctx.abortSignal,
-                });
+                let response: Response;
+                try {
+                  response = await fetch(part.media.url, {
+                    signal: ctx.abortSignal,
+                  });
+                } catch (e: any) {
+                  // fetch repeats the URL in some of its own errors, for
+                  // instance when the URL has credentials before the host.
+                  if (typeof e?.message === 'string') {
+                    const message = redactUrlIn(e.message, part.media.url);
+                    if (message !== e.message) throw new TypeError(message);
+                  }
+                  throw e;
+                }
                 if (!response.ok) {
                   // The reply to a failed request is not the media, and
                   // maxBytes does not cover it: drop it unread.
