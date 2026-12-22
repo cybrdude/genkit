@@ -336,6 +336,50 @@ describe('downloadRequestMedia', () => {
       assertRedacted(message);
     });
 
+    it('names host and path only when fetch itself refuses the URL', async () => {
+      // No mock: fetch throws for a URL with credentials before it connects,
+      // and its message repeats the whole URL.
+      const ai = genkit({});
+      const pm = ai.defineModel({ name: 'spyModel' }, async () => ({
+        message: { role: 'model', content: [{ text: 'ok' }] },
+      }));
+
+      const res = await ai.generate({
+        model: pm,
+        prompt: [{ media: { url: signedUrl } }],
+        use: [downloadRequestMedia()],
+      });
+      assert.strictEqual(res.finishReason, 'failed');
+      const message = res.error?.message ?? '';
+      assert.match(message, /includes credentials/);
+      assert.ok(message.includes('https://example.com/bucket/cat.png'));
+      for (const secret of ['sig-marker', 'pass-marker', 'frag-marker']) {
+        assert.ok(!message.includes(secret), `${secret} in: ${message}`);
+      }
+    });
+
+    it('leaves a fetch error that does not name the URL as it is', async () => {
+      const fetchMock = mock.method(globalThis, 'fetch', async () => {
+        throw new TypeError('fetch failed');
+      });
+      try {
+        const ai = genkit({});
+        const pm = ai.defineModel({ name: 'spyModel' }, async () => ({
+          message: { role: 'model', content: [{ text: 'ok' }] },
+        }));
+
+        const res = await ai.generate({
+          model: pm,
+          prompt: [{ media: { url: 'https://example.com/cat.png?sig=x' } }],
+          use: [downloadRequestMedia()],
+        });
+        assert.strictEqual(res.finishReason, 'failed');
+        assert.strictEqual(res.error?.message, 'fetch failed');
+      } finally {
+        fetchMock.mock.restore();
+      }
+    });
+
     it('names host and path only when response.body is null', async () => {
       const res = new Response(Buffer.from('0123456789'), {
         status: 200,
